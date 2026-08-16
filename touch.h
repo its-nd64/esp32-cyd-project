@@ -1,0 +1,376 @@
+#pragma once
+#include "SPI.h"
+#include "XPT2046_Touchscreen.h"
+#include "nvs_flash.h"
+#include "nvs.h"
+#include "esp_wifi.h"
+#include "display.h"
+#include "settings.h"
+#include "whitelist.h"
+
+SPIClass tsSPI = SPIClass(VSPI);
+XPT2046_Touchscreen ts(33, 36);
+
+void enterLightSleepCycle();
+
+float calA, calB, calC, calD, calE, calF;
+bool touchCalibrated = false;
+
+inline void saveTouchCal() {
+	nvs_handle_t h;
+	if (nvs_open("touchcal", NVS_READWRITE, &h) != ESP_OK) return;
+	float coeff[6] = { calA, calB, calC, calD, calE, calF };
+	nvs_set_blob(h, "coeff", coeff, sizeof(coeff));
+	nvs_commit(h);
+	nvs_close(h);
+}
+
+inline bool loadTouchCal() {
+	nvs_handle_t h;
+	if (nvs_open("touchcal", NVS_READONLY, &h) != ESP_OK) return false;
+	float coeff[6];
+	size_t len = sizeof(coeff);
+	esp_err_t err = nvs_get_blob(h, "coeff", coeff, &len);
+	nvs_close(h);
+	if (err != ESP_OK || len != sizeof(coeff)) return false;
+	calA = coeff[0]; calB = coeff[1]; calC = coeff[2];
+	calD = coeff[3]; calE = coeff[4]; calF = coeff[5];
+	return true;
+}
+
+void drawTarget(int x, int y, PaletteColor color) {
+	if (!xSemaphoreTake(drawSemaphore, portMAX_DELAY)) return;
+	sprite.fillRect(x - 10, y - 1, 20, 2, color);
+	sprite.fillRect(x - 1, y - 10, 2, 20, color);
+	sprite.pushSprite(0, 0);
+	xSemaphoreGive(drawSemaphore);
+}
+
+#define TOUCH_MIN_PRESSURE 300
+
+bool readRawTouch(int16_t &x, int16_t &y) {
+	if (!ts.touched()) return false;
+	const int samples = 4;
+	long sx = 0, sy = 0;
+	int got = 0;
+	for (int i = 0; i < samples; i++) {
+		if (!ts.touched()) break;
+		TS_Point p = ts.getPoint();
+		if (p.z < TOUCH_MIN_PRESSURE) { delay(3); continue; }
+		sx += p.x; sy += p.y;
+		got++;
+		delay(3);
+	}
+	if (got < samples / 2) return false;
+	x = (int16_t)(sx / got);
+	y = (int16_t)(sy / got);
+	return true;
+}
+
+void waitForRelease() {
+	while (ts.touched()) delay(10);
+	delay(150);
+}
+
+bool sampleCalPoint(int screenX, int screenY, int16_t &rawX, int16_t &rawY) {
+	drawTarget(screenX, screenY, PAL_WHITE);
+	while (!ts.touched()) delay(10);
+	delay(50);
+	if (!readRawTouch(rawX, rawY)) return false;
+	waitForRelease();
+	drawTarget(screenX, screenY, PAL_BLACK);
+	return true;
+}
+
+float det3x3(float a, float b, float c, float d, float e, float f, float g, float h, float i) {
+	return a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+}
+
+void solveAffine(float x[3], float y[3], float X[3], float Y[3]) {
+	float det = det3x3(x[0], y[0], 1, x[1], y[1], 1, x[2], y[2], 1);
+
+	calA = det3x3(X[0], y[0], 1, X[1], y[1], 1, X[2], y[2], 1) / det;
+	calB = det3x3(x[0], X[0], 1, x[1], X[1], 1, x[2], X[2], 1) / det;
+	calC = det3x3(x[0], y[0], X[0], x[1], y[1], X[1], x[2], y[2], X[2]) / det;
+
+	calD = det3x3(Y[0], y[0], 1, Y[1], y[1], 1, Y[2], y[2], 1) / det;
+	calE = det3x3(x[0], Y[0], 1, x[1], Y[1], 1, x[2], Y[2], 1) / det;
+	calF = det3x3(x[0], y[0], Y[0], x[1], y[1], Y[1], x[2], y[2], Y[2]) / det;
+}
+
+void calibrateTouch() {
+	int w = sprite.width(), h = sprite.height();
+	float screenX[3] = { 30.0f, (float)(w - 30), (float)(w / 2) };
+	float screenY[3] = { 30.0f, (float)(h / 2), (float)(h - 30) };
+	float rawX[3], rawY[3];
+
+	xSemaphoreTake(drawSemaphore, portMAX_DELAY);
+	sprite.fillSprite(PAL_BLACK);
+	sprite.pushSprite(0, 0);
+	xSemaphoreGive(drawSemaphore);
+
+	for (int i = 0; i < 3; i++) {
+		int16_t rx, ry;
+		while (!sampleCalPoint((int)screenX[i], (int)screenY[i], rx, ry)) {}
+		rawX[i] = rx; rawY[i] = ry;
+	}
+
+	solveAffine(rawX, rawY, screenX, screenY);
+	touchCalibrated = true;
+	saveTouchCal();
+
+	xSemaphoreTake(drawSemaphore, portMAX_DELAY);
+	sprite.fillSprite(PAL_BLACK);
+	sprite.setCursor(10, 10);
+	sprite.println("Calibration saved");
+	sprite.pushSprite(0, 0);
+	xSemaphoreGive(drawSemaphore);
+	delay(500);
+}
+
+bool getCalibratedTouch(int16_t &x, int16_t &y) {
+	if (!touchCalibrated) return false;
+	int16_t rx, ry;
+	if (!readRawTouch(rx, ry)) return false;
+	x = (int16_t)(calA * rx + calB * ry + calC);
+	y = (int16_t)(calD * rx + calE * ry + calF);
+	return true;
+}
+
+namespace touchGesture {
+	const unsigned long RELEASE_GRACE_MS = 80;
+	const int SWIPE_MIN_DIST = 40;
+	const int SWIPE_MAX_VERT = 60;
+	const unsigned long HOLD_MS = 600;
+	const unsigned long AP_HOLD_MS = 600;
+	const int HOLD_MAX_DRIFT = 25;
+	unsigned long touchStartTime = 0;
+	unsigned long touchDownTime = 0;
+	unsigned long releaseStartTime = 0;
+	bool releasePending = false;
+	bool downConfirmed = false;
+	bool wasTouched = false;
+	bool holdFired = false;
+	bool holdEligible = true;
+	bool apRowHit = false;
+	bool tableHit = false;
+	int tableHitChIdx = 0;
+	bool settingsHit = false;
+	int settingsHitIdx = 0;
+	bool pcapBtnHit = false;
+	bool specBtnHit = false;
+	bool sleepBtnHit = false;
+	bool sleepNowBtnHit = false;
+	int16_t downX = 0, downY = 0;
+}
+
+bool touchInputEnabled = true;
+
+void doTap() {
+	if (menuIndex == 4) return;
+	if (menuIndex == 3) {
+		if (touchGesture::pcapBtnHit) { togglePcapCapture(); display_draw(); return; }
+		if (touchGesture::specBtnHit) { menuIndex = 4; display_draw(); return; }
+		if (touchGesture::sleepBtnHit) { sleepDisabledThisSession = !sleepDisabledThisSession; display_draw(); return; }
+		if (touchGesture::sleepNowBtnHit) { enterLightSleepCycle(); display_draw(); return; }
+		if (touchGesture::settingsHit) { settingsIndex = touchGesture::settingsHitIdx; display_draw(); }
+		return;
+	}
+	if (menuIndex == 0) { apSelected = false; ledcWrite(1, hopPaused ? 255 - ledBrightness : 255); }
+	else menuIndex = (menuIndex == 1) ? 2 : 1;
+	display_draw();
+}
+
+void doSwipe(int dir) {
+	if (menuIndex == 4) return;
+	if (menuIndex == 3) { settingsAdjust(dir); display_draw(); return; }
+	apSelected = false;
+	if (menuIndex == 0) menuIndex = (dir < 0) ? 2 : 1;
+	else menuIndex = 0;
+	display_draw();
+}
+
+void doHold() {
+	if (menuIndex == 4) { menuIndex = 0; display_draw(); return; }
+	menuIndex = (menuIndex == 3) ? 0 : 3;
+	display_draw();
+}
+
+void doTableTap(int chIdx) {
+	channelIndex = chIdx;
+	tuneChannel(channels[channelIndex]);
+	hopPaused = true;
+	ledcWrite(1, 255 - ledBrightness);
+	display_draw();
+}
+
+void touchGestureTick() {
+	if (!touchInputEnabled) return;
+
+	int16_t rx, ry;
+	bool rawTouched = getCalibratedTouch(rx, ry);
+	unsigned long now = millis();
+
+	bool touched;
+	static int16_t lastX = 0, lastY = 0;
+	if (rawTouched) {
+		lastX = rx; lastY = ry;
+		touchGesture::releasePending = false;
+		touched = true;
+	} else if (touchGesture::wasTouched) {
+		if (!touchGesture::releasePending) {
+			touchGesture::releasePending = true;
+			touchGesture::releaseStartTime = now;
+		}
+		touched = (now - touchGesture::releaseStartTime < touchGesture::RELEASE_GRACE_MS);
+	} else {
+		touched = false;
+	}
+	int16_t x = lastX, y = lastY;
+
+	if (touched && !touchGesture::wasTouched) {
+		lastActivityTime = now; // touch counts as activity too, not just GPIO0
+		touchGesture::touchStartTime = now;
+		touchGesture::downConfirmed = true;
+		touchGesture::touchDownTime = now;
+		touchGesture::downX = x;
+		touchGesture::downY = y;
+		touchGesture::holdFired = false;
+		touchGesture::holdEligible = true;
+		touchGesture::apRowHit = false;
+		touchGesture::tableHit = false;
+		touchGesture::settingsHit = false;
+		touchGesture::pcapBtnHit = false;
+		touchGesture::specBtnHit = false;
+		touchGesture::sleepBtnHit = false;
+		touchGesture::sleepNowBtnHit = false;
+
+		if (menuIndex == 0) {
+			int chIdx;
+			if (findTableColAt(x, y, chIdx)) {
+				touchGesture::tableHit = true;
+				touchGesture::tableHitChIdx = chIdx;
+			} else if (hopPaused) {
+				Mac hitMac;
+				if (findApRowAt(y, hitMac)) {
+					touchGesture::apRowHit = true;
+					selectedApMac = hitMac;
+					apSelected = true;
+				} else if (apSelected) {
+					apSelected = false;
+				}
+				display_draw();
+			}
+		} else if (menuIndex == 3) {
+			if (findPcapButtonAt(x, y)) {
+				touchGesture::pcapBtnHit = true;
+			} else if (findSpectrumButtonAt(x, y)) {
+				touchGesture::specBtnHit = true;
+			} else if (findSleepButtonAt(x, y)) {
+				touchGesture::sleepBtnHit = true;
+			} else if (findSleepNowButtonAt(x, y)) {
+				touchGesture::sleepNowBtnHit = true;
+			} else {
+				int idx;
+				if (findSettingsRowAt(x, y, idx)) {
+					touchGesture::settingsHit = true;
+					touchGesture::settingsHitIdx = idx;
+				}
+			}
+		}
+	}
+
+	if (touched && touchGesture::downConfirmed && touchGesture::holdEligible && !touchGesture::holdFired) {
+		int dx = x - touchGesture::downX;
+		int dy = y - touchGesture::downY;
+		if (abs(dx) > touchGesture::HOLD_MAX_DRIFT || abs(dy) > touchGesture::HOLD_MAX_DRIFT) {
+			touchGesture::holdEligible = false;
+		} else if (touchGesture::apRowHit) {
+			if (now - touchGesture::touchDownTime >= touchGesture::AP_HOLD_MS) {
+				whitelistToggle(selectedApMac);
+				apSelected = false;
+				touchGesture::holdFired = true;
+				display_draw();
+			}
+		} else if (now - touchGesture::touchDownTime >= touchGesture::HOLD_MS) {
+			doHold();
+			touchGesture::holdFired = true;
+		}
+	}
+
+	if (!touched && touchGesture::wasTouched && touchGesture::downConfirmed && !touchGesture::holdFired) {
+		if (touchGesture::apRowHit) {
+			if (apSelected) { apSelected = false; display_draw(); }
+		} else {
+			int dx = x - touchGesture::downX;
+			int dy = y - touchGesture::downY;
+			if (abs(dx) >= touchGesture::SWIPE_MIN_DIST && abs(dy) <= touchGesture::SWIPE_MAX_VERT) doSwipe(dx > 0 ? 1 : -1);
+			else if (touchGesture::tableHit) doTableTap(touchGesture::tableHitChIdx);
+			else doTap();
+		}
+	}
+
+	if (!touched) touchGesture::downConfirmed = false;
+	touchGesture::wasTouched = touched;
+}
+
+bool gpio0HeldForRecal() {
+	pinMode(0, INPUT_PULLUP);
+	unsigned long start = millis();
+	bool low = false;
+	while (millis() - start < 200) {
+		if (digitalRead(0) == LOW) low = true;
+		delay(5);
+	}
+	return low;
+}
+
+int io0LastState = HIGH;
+unsigned long io0LastChangeTime = 0;
+
+// Set by enterLightSleepCycle() on an ext0 (GPIO0) wake -- that same button
+// press also looks like a normal edge to io0Tick() below, which would
+// otherwise toggle touchInputEnabled off right as the user wakes the device.
+// Swallow exactly that one edge, then behave normally again.
+volatile bool skipNextIo0Toggle = false;
+
+void io0Tick() {
+	int state = digitalRead(0);
+	unsigned long now = millis();
+
+	if (state != io0LastState && now - io0LastChangeTime > 50) {
+		io0LastChangeTime = now;
+		io0LastState = state;
+		lastActivityTime = now; // any GPIO0 edge resets the sleep-cycle idle timer
+		if (state == LOW) {
+			if (skipNextIo0Toggle) skipNextIo0Toggle = false;
+			else touchInputEnabled = !touchInputEnabled;
+		}
+	}
+}
+
+void applyRotation() {
+	// tft.setRotation() must be serialized against the "display" task's continuous
+	// tft/sprite SPI traffic in display_draw() (same drawSemaphore that guards every
+	// other tft.* call site) -- calling it unguarded from the "touch" task let the two
+	// tasks drive the SPI peripheral at the same time, which is what was producing the
+	// intermittent SPI write timeout on screen flip.
+	xSemaphoreTake(drawSemaphore, portMAX_DELAY);
+	tft.setRotation(displayFlipped ? 1 : 3);
+	xSemaphoreGive(drawSemaphore);
+	// ts (touchscreen) is a separate SPI peripheral only ever touched from this same
+	// "touch" task, so no cross-task race here -- no guard needed.
+	ts.setRotation(displayFlipped ? 3 : 1);
+}
+
+void init_touch() {
+	tsSPI.begin(25, 39, 32, 33);
+	ts.begin(tsSPI);
+	ts.setRotation(displayFlipped ? 3 : 1);
+
+	nvs_flash_init();
+	bool forceRecal = gpio0HeldForRecal();
+	io0LastState = digitalRead(0);
+	if (forceRecal || !loadTouchCal()) calibrateTouch();
+	else touchCalibrated = true;
+}
