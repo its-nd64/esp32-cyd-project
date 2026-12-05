@@ -15,8 +15,11 @@ unsigned long handshakesSaved = 0, pmkidsSaved = 0;
 struct CaptureItem { uint8_t *payload; uint32_t len; uint64_t ts_us; };
 QueueHandle_t sdCaptureQueue;
 
-#define SD_FLUSH_MS 500
+#define SD_FLUSH_MS 2000
 #define SD_PROBE_MS 3000
+
+#define SD_WRITE_BUF_SIZE (32 * 1024)
+uint8_t *sdWriteBuf = nullptr;
 
 SemaphoreHandle_t sdMutex;
 sdmmc_card_t *sdCard = nullptr;
@@ -53,48 +56,14 @@ void writePcapPacket(FILE *f, const uint8_t *payload, uint32_t len, uint64_t ts_
 	fwrite(payload, 1, len, f);
 }
 
-bool trySdMountQuickLocked() {
+bool trySdMountAtFreqsLocked(const int *freqs, size_t count) {
 	spi_bus_config_t bus = {
 		.mosi_io_num = 23,
 		.miso_io_num = 19,
 		.sclk_io_num = 18,
 		.quadwp_io_num = -1,
 		.quadhd_io_num = -1,
-		.max_transfer_sz = 4096,
-	};
-
-	sdspi_device_config_t slot = SDSPI_DEVICE_CONFIG_DEFAULT();
-	slot.gpio_cs = (gpio_num_t)5;
-	slot.host_id = SPI2_HOST;
-
-	sdmmc_host_t host = SDSPI_HOST_DEFAULT();
-	host.max_freq_khz = 400;
-
-	esp_vfs_fat_sdmmc_mount_config_t mount = {
-		.format_if_mount_failed = false,
-		.max_files = 4,
-		.allocation_unit_size = 16 * 1024,
-	};
-
-	spi_bus_initialize(SPI2_HOST, &bus, SDSPI_DEFAULT_DMA);
-	if (esp_vfs_fat_sdspi_mount("/sd", &host, &slot, &mount, &sdCard) == ESP_OK) {
-		uint64_t cardSize = (uint64_t)sdCard->csd.capacity * sdCard->csd.sector_size / (1024 * 1024);
-		DBG("SD Card Found (quick probe), Size: %lluMB @ 400kHz\n", cardSize);
-		return true;
-	}
-	if (sdCard) { esp_vfs_fat_sdcard_unmount("/sd", sdCard); sdCard = nullptr; }
-	spi_bus_free(SPI2_HOST);
-	return false;
-}
-
-bool trySdMountLocked() {
-	spi_bus_config_t bus = {
-		.mosi_io_num = 23,
-		.miso_io_num = 19,
-		.sclk_io_num = 18,
-		.quadwp_io_num = -1,
-		.quadhd_io_num = -1,
-		.max_transfer_sz = 4096,
+		.max_transfer_sz = 32768,
 	};
 
 	sdspi_device_config_t slot = SDSPI_DEVICE_CONFIG_DEFAULT();
@@ -109,9 +78,8 @@ bool trySdMountLocked() {
 		.allocation_unit_size = 16 * 1024,
 	};
 
-	static const int freqs[] = { 20000, 10000, 5000, 1000, 400 };
-	for (int freq : freqs) {
-		host.max_freq_khz = freq;
+	for (size_t i = 0; i < count; i++) {
+		host.max_freq_khz = freqs[i];
 		spi_bus_initialize(SPI2_HOST, &bus, SDSPI_DEFAULT_DMA);
 		if (esp_vfs_fat_sdspi_mount("/sd", &host, &slot, &mount, &sdCard) == ESP_OK) {
 			uint64_t cardSize = (uint64_t)sdCard->csd.capacity * sdCard->csd.sector_size / (1024 * 1024);
@@ -124,14 +92,24 @@ bool trySdMountLocked() {
 	return false;
 }
 
+bool trySdMountLocked() {
+	static const int freqs[] = { 20000, 10000, 5000, 1000, 400 };
+	return trySdMountAtFreqsLocked(freqs, sizeof(freqs) / sizeof(freqs[0]));
+}
+
+bool trySdMountQuickLocked() {
+	static const int slowFreq[] = { 400 };
+	return trySdMountAtFreqsLocked(slowFreq, 1);
+}
+
 void unmountSdLocked(bool isError = true) {
 	if (!haveSD) return;
 	if (capFile) { fclose(capFile); capFile = nullptr; }
 	if (sdCard) { esp_vfs_fat_sdcard_unmount("/sd", sdCard); sdCard = nullptr; }
 	spi_bus_free(SPI2_HOST);
 	haveSD = false;
-	if (isError) logBoth(PAL_RED, "SD card error, unmounted");
-	else logBoth(PAL_ORANGE, "SD disabled, unmounted");
+	if (isError) logBoth(TFT_RED, "SD card error, unmounted");
+	else logBoth(TFT_ORANGE, "SD disabled, unmounted");
 	DBG("SD unmounted\n");
 }
 
@@ -155,6 +133,9 @@ void openCaptureFileLocked() {
 		unmountSdLocked();
 		return;
 	}
+	if (!sdWriteBuf) sdWriteBuf = (uint8_t*)heap_caps_malloc(SD_WRITE_BUF_SIZE, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+	if (sdWriteBuf) setvbuf(capFile, (char*)sdWriteBuf, _IOFBF, SD_WRITE_BUF_SIZE);
+	else DBG("sd write buf alloc failed, capFile using default stdio buffer\n");
 	static const uint8_t pcapHdr[24] = {
 		0xD4, 0xC3, 0xB2, 0xA1,
 		0x02, 0x00,
@@ -165,7 +146,6 @@ void openCaptureFileLocked() {
 		0x69, 0x00, 0x00, 0x00,
 	};
 	fwrite(pcapHdr, 1, 24, capFile);
-	fflush(capFile);
 	if (sdWriteFailedLocked(capFile)) return;
 	capLastFlush = millis();
 	DBG("capture started: %s\n", path);
@@ -206,8 +186,9 @@ void writeRawCapture(const uint8_t *payload, uint32_t len, uint64_t ts_us) {
 
 void queueRawCapture(const uint8_t *payload, uint32_t len, uint64_t ts_us) {
 	if (!captureEnabled || !haveSD) return;
-	CaptureItem *item = new CaptureItem();
-	item->payload = (uint8_t*)malloc(len);
+	CaptureItem *item = new(std::nothrow) CaptureItem();
+	if (!item) return;
+	item->payload = (uint8_t*)heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 	if (!item->payload) { delete item; return; }
 	memcpy(item->payload, payload, len);
 	item->len = len;
@@ -222,6 +203,67 @@ void applySdDisabled() {
 	if (!sdDisabled) return;
 	xSemaphoreTake(sdMutex, portMAX_DELAY);
 	unmountSdLocked(false);
+	xSemaphoreGive(sdMutex);
+}
+
+void runSdBenchmark() {
+	bool previousSpecPause = specPauseTasks;
+	bool previousHopPause = hopPaused;
+	specPauseTasks = true;
+	hopPaused = true;
+	delay(100);
+
+	xSemaphoreTake(sdMutex, portMAX_DELAY);
+	if (!haveSD) {
+		printf("sd bench: no SD card\n");
+		xSemaphoreGive(sdMutex);
+		specPauseTasks = previousSpecPause;
+		hopPaused = previousHopPause;
+		return;
+	}
+	const size_t chunkSize = 32 * 1024;
+	const size_t totalSize = 1 * 1024 * 1024;
+	uint8_t *chunk = (uint8_t*)heap_caps_malloc(chunkSize, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+	if (!chunk) {
+		printf("sd bench: chunk alloc failed\n");
+		xSemaphoreGive(sdMutex);
+		specPauseTasks = previousSpecPause;
+		hopPaused = previousHopPause;
+		return;
+	}
+	memset(chunk, 0xA5, chunkSize);
+	FILE *f = fopen("/sd/bench.tmp", "wb");
+	if (!f) {
+		printf("sd bench: open failed errno:%d\n", errno);
+		free(chunk);
+		xSemaphoreGive(sdMutex);
+		specPauseTasks = previousSpecPause;
+		hopPaused = previousHopPause;
+		return;
+	}
+	setvbuf(f, NULL, _IONBF, 0);
+
+	uint32_t start = millis();
+	size_t written = 0;
+	while (written < totalSize) {
+		size_t n = fwrite(chunk, 1, chunkSize, f);
+		if (n != chunkSize) {
+			printf("sd bench: short write %u/%u errno:%d\n", (unsigned)n, (unsigned)chunkSize, errno);
+			break;
+		}
+		written += n;
+	}
+	fflush(f);
+	fsync(fileno(f));
+	uint32_t elapsed = millis() - start;
+	fclose(f);
+	remove("/sd/bench.tmp");
+	free(chunk);
+	specPauseTasks = previousSpecPause;
+	hopPaused = previousHopPause;
+
+	float mbps = elapsed ? ((float)written / 1048576.0f) / ((float)elapsed / 1000.0f) : 0;
+	printf("sd bench: %u bytes in %ums, %.2f MB/s\n", (unsigned)written, elapsed, mbps);
 	xSemaphoreGive(sdMutex);
 }
 
@@ -243,14 +285,11 @@ void init_sd() {
 		xSemaphoreGive(sdMutex);
 	}
 
-	xTaskCreatePinnedToCore([](void *_) {
+	if (xTaskCreatePinnedToCore([](void *_) {
 		static unsigned long lastProbeAttempt = 0;
 		while (1) {
 			if (specPauseTasks) { delay(50); continue; }
 
-			// Blocking wait on the highest-volume, most latency-sensitive queue.
-			// Anything queued here gets handled almost immediately; the 200ms
-			// timeout just caps how long dump/pmkid/probe can be starved.
 			CaptureItem *capItem;
 			if (xQueueReceive(sdCaptureQueue, &capItem, pdMS_TO_TICKS(200)) == pdTRUE) {
 				writeRawCapture(capItem->payload, capItem->len, capItem->ts_us);
@@ -258,8 +297,6 @@ void init_sd() {
 				delete capItem;
 			}
 
-			// Drain fully non-blocking -- these are rare/bursty (one item per
-			// captured handshake/PMKID), never worth blocking capture on.
 			HandshakeDump *dump;
 			while (xQueueReceive(sdDumpQueue, &dump, 0) == pdTRUE) {
 				DBG("sdDumpQueue dequeued, depth:%d\n", (int)uxQueueMessagesWaiting(sdDumpQueue));
@@ -332,10 +369,6 @@ void init_sd() {
 				fflush(f);
 				fsync(fileno(f));
 				if (sdWriteFailedLocked(f)) {
-					// sdWriteFailedLocked() already called unmountSdLocked(), which does
-					// f_mount(NULL,...) and frees the FATFS volume state. fclose(f) here
-					// would route through FATFS's f_close() and touch that just-freed
-					// state (use-after-free) -- the handle is moot anyway, drop it.
 					xSemaphoreGive(sdMutex);
 					delete dump;
 					continue;
@@ -350,8 +383,6 @@ void init_sd() {
 					fflush(hf);
 					fsync(fileno(hf));
 					if (sdWriteFailedLocked(hf)) {
-						// see note above: sdWriteFailedLocked() already unmounted the
-						// card, fclose(hf) here would touch the freed FATFS volume state
 						xSemaphoreGive(sdMutex);
 						delete dump;
 						continue;
@@ -366,7 +397,7 @@ void init_sd() {
 				xSemaphoreGive(sdMutex);
 
 				if (hcLines > 0) handshakesSaved++;
-				logBoth(PAL_WHITE, "Saved %s.pcap (%d hash%s)", dump->pairLabel, hcLines, hcLines == 1 ? "" : "es");
+				logBoth(TFT_WHITE, "Saved %s.pcap (%d hash%s)", dump->pairLabel, hcLines, hcLines == 1 ? "" : "es");
 				delete dump;
 			}
 
@@ -410,8 +441,6 @@ void init_sd() {
 				fflush(f);
 				fsync(fileno(f));
 				if (sdWriteFailedLocked(f)) {
-					// see note above: sdWriteFailedLocked() already unmounted the
-					// card, fclose(f) here would touch the freed FATFS volume state
 					xSemaphoreGive(sdMutex);
 					delete pdump;
 					continue;
@@ -421,23 +450,21 @@ void init_sd() {
 				xSemaphoreGive(sdMutex);
 
 				pmkidsSaved++;
-				logBoth(PAL_WHITE, "Saved PMKID: %s", staSafe);
+				logBoth(TFT_WHITE, "Saved PMKID: %s", staSafe);
 				delete pdump;
 			}
 
-			// Reconnect probe, same SD_PROBE_MS cadence as before, just
-			// piggybacked on this task's loop instead of its own.
 			unsigned long now = millis();
 			if (!haveSD && !sdDisabled && now - lastProbeAttempt >= SD_PROBE_MS) {
 				lastProbeAttempt = now;
 				xSemaphoreTake(sdMutex, portMAX_DELAY);
 				if (!haveSD && trySdMountQuickLocked()) {
 					haveSD = true;
-					logBoth(PAL_GREEN, "SD card inserted");
+					logBoth(TFT_GREEN, "SD card inserted");
 					if (captureEnabled) openCaptureFileLocked();
 				}
 				xSemaphoreGive(sdMutex);
 			}
 		}
-	}, "sd worker", 4600, NULL, 2, NULL, 1);
+	}, "sd worker", 9000, NULL, 2, NULL, 1) != pdPASS) DBG("failed to create sd worker task\n");
 }

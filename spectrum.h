@@ -234,7 +234,13 @@ inline uint8_t spectrumScaleLine(int32_t raw) {
 #define SPEC_CHTICK_IDX 1
 #define SPEC_DOMBOX_IDX 4
 // same color issue with the waterfall LOL, since there isnt a lot, imma adjust this by hand
-static uint16_t specLinePalette[] = {TFT_BLACK, TFT_WHITE, TFT_DARKGREY, TFT_YELLOW, TFT_GREEN};
+static uint16_t specLinePalette[] = {
+	(uint16_t)((TFT_BLACK >> 8) | (TFT_BLACK << 8)),
+	(uint16_t)((TFT_WHITE >> 8) | (TFT_WHITE << 8)),
+	(uint16_t)((TFT_DARKGREY >> 8) | (TFT_DARKGREY << 8)),
+	(uint16_t)((TFT_YELLOW >> 8) | (TFT_YELLOW << 8)),
+	(uint16_t)((TFT_GREEN >> 8) | (TFT_GREEN << 8)),
+};
 
 static const int SPEC_CHTICK_X[13] = {36, 51, 66, 81, 96, 111, 126, 141, 156, 171, 186, 201, 216};
 
@@ -505,8 +511,8 @@ void drawSpectrum() {
 	for (int i = 0; i < SPEC_SPRITE_W; i++) specChunkBuf[i] = band;
 #else
 	for (int i = 0; i < SPEC_BINS; i++) {
-		int v0 = (uint8_t)constrain(spectrumPower[i], 0, 255);
-		int v1 = (i + 1 < SPEC_BINS) ? (uint8_t)constrain(spectrumPower[i + 1], 0, 255) : v0;
+		int v0 = spectrumScale(spectrumPower[i]);
+		int v1 = (i + 1 < SPEC_BINS) ? spectrumScale(spectrumPower[i + 1]) : v0;
 		for (int px = 0; px < SPEC_PX_PER_MHZ; px++) {
 			uint8_t vv = (uint8_t)(v0 + (v1 - v0) * px / SPEC_PX_PER_MHZ);
 			specChunkBuf[i * SPEC_PX_PER_MHZ + px] = vv;
@@ -535,7 +541,7 @@ inline bool specSweepAllZero() {
 }
 
 void init_spectrumTask() {
-	xTaskCreatePinnedToCore([](void *_) {
+	if (xTaskCreatePinnedToCore([](void *_) {
 		bool wasActive = false;
 		bool wasHopPaused = false;
 		while (1) {
@@ -566,11 +572,36 @@ void init_spectrumTask() {
 						xSemaphoreTake(drawSemaphore, portMAX_DELAY);
 						tft.setRotation(4);
 						tft.fillScreen(TFT_BLACK);
-						tft.setTextColor(PAL_RED);
+						tft.setTextColor(TFT_RED);
 						tft.drawString("Unable to init radio hardware!", tft.width() / 2, tft.height() / 2);
 						xSemaphoreGive(drawSemaphore);
-						delay(100);
+						delay(2000);
+
+						// Radio never came up -- bail back to normal mode instead of proceeding
+						// into a spectrum view that will just show broken/all-zero data forever.
+						// Same restore sequence as the normal exit path below.
+						ram_enable_agc();
+						tuneChannel(channels[channelIndex]);
+						esp_wifi_set_promiscuous(true);
+						esp_wifi_set_promiscuous_rx_cb(onPacket);
+						hopPaused = wasHopPaused;
+						specPauseTasks = false;
+						menuIndex = 0;
+						wasActive = false;
+						continue;
 					}
+
+					// Fresh session: don't let EMA/dominant-channel smoothing state (and the HT40
+					// hold timer) carry over stale values from whenever the last spectrum session
+					// ended -- otherwise the first frames blend in old data, and a stale "HT40"
+					// indicator can linger for up to SPEC_HT40_HOLD_FRAMES after re-entry.
+					specLineEmaInit = false;
+					specDomHistCount = 0;
+					specDomHistIdx = 0;
+					specDomCandidateStreak = 0;
+					specHt40FramesSinceSeen = SPEC_HT40_HOLD_FRAMES;
+					specDomDisplayed = {0, false, false, 0, 0, 0};
+					specDomCandidate = {0, false, false, 0, 0, 0};
 
 					xSemaphoreTake(drawSemaphore, portMAX_DELAY);
 					tft.setRotation(4);
@@ -616,5 +647,5 @@ void init_spectrumTask() {
 			}
 			else delay(100);
 		}
-	}, "spectrum sweep", 3000, NULL, 2, NULL, 0);
+	}, "spectrum sweep", 4000, NULL, 2, NULL, 0) != pdPASS) DBG("failed to create spectrum sweep task\n");
 }

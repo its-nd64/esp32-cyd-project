@@ -35,16 +35,27 @@ static void logRingWriteLocked(LogRingState &r, uint16_t color, const char *msg)
 	uint16_t start = r.writePos;
 	uint16_t end = start + len;
 
-	// Evict oldest slots whose byte range overlaps the region we're about
-	// to overwrite. Safe because writes only ever move forward (with wraps),
-	// so overlap can only ever hit the oldest surviving entries first.
-	while (r.size > 0) {
-		LogSlot &oldest = r.slots[r.head];
-		uint16_t oldStart = oldest.offset;
-		uint16_t oldEnd = oldest.offset + oldest.len + 1; // +1 for null term
+	// Evict every currently-held slot whose byte range overlaps the region we're
+	// about to overwrite. Can't stop at the first non-overlapping slot: writes
+	// wrap, so a slot written just before a wrap has a high byte offset but is
+	// OLDER (in ring order) than a slot written just after the wrap, which has a
+	// low offset -- byte-offset order doesn't always match age order across a
+	// wrap boundary. Scan every held slot and evict up through the last one (in
+	// ring order) that overlaps; a circular queue can only shrink from the
+	// front, so that also evicts any older, non-overlapping slots ahead of it --
+	// a harmless early drop, unlike leaving a slot's bytes silently corrupted by
+	// the memcpy below while its LogSlot is still reported as valid.
+	int evictThrough = -1;
+	for (int i = 0; i < r.size; i++) {
+		int idx = (r.head + i) % LOG_RING_SIZE;
+		uint16_t oldStart = r.slots[idx].offset;
+		uint16_t oldEnd = r.slots[idx].offset + r.slots[idx].len + 1; // +1 for null term
 		bool overlap = !(oldEnd <= start || oldStart >= end);
-		if (overlap) { r.head = (r.head + 1) % LOG_RING_SIZE; r.size--; }
-		else break;
+		if (overlap) evictThrough = i;
+	}
+	if (evictThrough >= 0) {
+		r.head = (r.head + evictThrough + 1) % LOG_RING_SIZE;
+		r.size -= (evictThrough + 1);
 	}
 
 	memcpy(r.buf + start, msg, len);

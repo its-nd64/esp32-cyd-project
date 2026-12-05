@@ -87,6 +87,7 @@ void settingsAdjust(int dir) {
 	} else if (settingsIndex == 4) {
 		int v = (int)ledBrightness + dir * 25;
 		ledBrightness = (uint8_t)constrain(v, 5, 255);
+		ledcWrite(1, hopPaused ? 255 - ledBrightness : 255);
 	} else if (settingsIndex == 5) {
 		ht40Enabled = !ht40Enabled;
 		applyHt40();

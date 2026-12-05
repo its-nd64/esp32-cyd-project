@@ -1,6 +1,7 @@
 #pragma once
 #include "Arduino.h"
 #include "esp_wifi.h"
+#include "esp_system.h"
 #include "esp_heap_caps.h"
 #include "types.h"
 #include "log.h"
@@ -8,12 +9,44 @@
 #include "hccapx.h"
 #include "whitelist.h"
 
-extern uint8_t ledBrightness;
-
 QueueHandle_t pktQueue;
+QueueHandle_t pktFreeQueueFast;
+QueueHandle_t pktFreeQueueSlow;
 void queueRawCapture(const uint8_t *payload, uint32_t len, uint64_t ts_us);
 
+// Keep burst buffering bounded and out of the general-purpose heap. A full
+// pool drops a packet instead of fragmenting memory or allowing backlog growth.
+//
+// Two tiers: a small internal-DRAM pool the ISR reaches for first (no PSRAM
+// access on the hot path for ordinary traffic), and the original PSRAM pool
+// as overflow once the fast tier is exhausted. PSRAM has plenty of headroom
+// for the overflow tier's size; internal DRAM doesn't, hence the fast tier
+// staying small.
+constexpr size_t PACKET_SLOT_FAST_COUNT = 8; // internal DRAM, ~32KB
+constexpr size_t PACKET_SLOT_COUNT = 256; // PSRAM overflow, 1MiB btw
+constexpr size_t PACKET_SLOT_SIZE = sizeof(wifi_pkt_rx_ctrl_t) + 4096;
+struct alignas(4) PacketSlot { uint8_t bytes[PACKET_SLOT_SIZE]; bool fromFastPool; };
+
 #define MAX_SESSIONS_PER_STA 4
+
+// Extra passive STA-discovery source beyond auth/EAPOL/data frames: a PS-Poll
+// (associated client waking from power-save) reveals a client's presence
+// without it ever completing a handshake we'd otherwise catch it on. Override
+// at build time (-DSTA_DETECT_EXTENDED=0) to disable.
+#ifndef STA_DETECT_EXTENDED
+#define STA_DETECT_EXTENDED 1
+#endif
+
+// findEapolOffset() self-guards on len, so 24 is safe for the generic data-frame
+// path too -- it just admits Null/QoS-Null frames (24/26 bytes, no payload) into
+// the toDS/fromDS STA-presence check below, which only needs macFrom/macTo/buf[1]
+// (already guaranteed by handlePacket's own len>=24 gate). 28 was really just the
+// old min for "has an actual data payload", not a safety requirement.
+#if STA_DETECT_EXTENDED
+#define DATA_FRAME_MIN_LEN 24
+#else
+#define DATA_FRAME_MIN_LEN 28
+#endif
 
 void capStaSessions(STA_Info &sta) {
 	while (sta.sessions.size() >= MAX_SESSIONS_PER_STA) {
@@ -32,7 +65,7 @@ Encryption parseBeaconEnc(uint8_t *buf, int len) {
 
 	bool hasWPA2 = false, hasWPA3 = false;
 	int pos = 36;
-	while (pos + 2 < len) {
+	while (pos + 2 <= len) {
 		uint8_t id = buf[pos], l = buf[pos + 1];
 		if (pos + 2 + l > len) break;
 		if (id == 0x30 && l >= 16) {
@@ -60,7 +93,7 @@ uint8_t parseChannel(uint8_t *buf, int len, uint8_t fallback) {
 		if (id == 0x03 && l >= 1) return buf[pos + 2];
 		pos += 2 + l;
 	}
-	log1(PAL_CYAN, "Beacon missing channel info, using fallback %d", fallback);
+	log1(TFT_CYAN, "Beacon missing channel info, using fallback %d", fallback);
 	return fallback;
 }
 
@@ -231,8 +264,7 @@ void trackEapolMessage(AP_Info &ap, STA_Info &sta, uint8_t *rawFrame, int rawLen
 		if (ev == EV_M1) session.replayCounter = info.replayCounter;
 
 		if (session.state == ST_DONE) {
-			logBoth(PAL_WHITE, "Handshake captured (SAE): %s -> %s", formatMac(sta.mac), ap.ssid[0] ? ap.ssid : formatMac(ap.bssid));
-			ledGreenOn = !ledGreenOn; ledcWrite(2, ledGreenOn ? 255 - ledBrightness : 255);
+			logBoth(TFT_WHITE, "Handshake captured (SAE): %s -> %s", formatMac(sta.mac), ap.ssid[0] ? ap.ssid : formatMac(ap.bssid));
 			queueSessionForSave(ap.ssid[0] ? ap.ssid : formatMac(ap.bssid), ap.bssid, sta.mac, ap.beaconRaw, ap.beacon_ts_us, session);
 			sta.sessions.erase(saeIt);
 		}
@@ -244,7 +276,7 @@ void trackEapolMessage(AP_Info &ap, STA_Info &sta, uint8_t *rawFrame, int rawLen
 		if (!advanceSession(*sta.pending, EV_M1, rawFrame, rawLen, now)) return;
 		sta.pending->replayCounter = info.replayCounter;
 		capStaSessions(sta);
-		sta.sessions[info.replayCounter] = *sta.pending;
+		sta.sessions[info.replayCounter] = std::move(*sta.pending);
 		sta.pendingValid = false;
 		sta.pending.reset();
 
@@ -255,7 +287,6 @@ void trackEapolMessage(AP_Info &ap, STA_Info &sta, uint8_t *rawFrame, int rawLen
 				uint8_t pmkid[16];
 				if (hc_extractPMKID(p1.keyData, p1.keyDataLen, pmkid)) {
 					queuePmkidForSave(ap.ssid[0] ? ap.ssid : formatMac(ap.bssid), ap.bssid, sta.mac, ap.beaconRaw, pmkid);
-					ledGreenOn = !ledGreenOn; ledcWrite(2, ledGreenOn ? 255 - ledBrightness : 255);
 				}
 			}
 		}
@@ -266,14 +297,14 @@ void trackEapolMessage(AP_Info &ap, STA_Info &sta, uint8_t *rawFrame, int rawLen
 	auto it = sta.sessions.find(m1Replay);
 	if (it == sta.sessions.end()) {
 		if (!strcmp(name, "M3")) {
-			logBoth(PAL_ORANGE, "M3 without M2 from AP:%s", ap.ssid[0] ? ap.ssid : formatMac(ap.bssid));
+			logBoth(TFT_ORANGE, "M3 without M2 from AP:%s", ap.ssid[0] ? ap.ssid : formatMac(ap.bssid));
 		}
 		return;
 	}
 	HandshakeSession &session = it->second;
 
 	if (!strcmp(name, "M4")) {
-		logBoth(PAL_GOLD, "M4 seen for %s (not needed, ignoring)", ap.ssid[0] ? ap.ssid : formatMac(ap.bssid));
+		logBoth(TFT_GOLD, "M4 seen for %s (not needed, ignoring)", ap.ssid[0] ? ap.ssid : formatMac(ap.bssid));
 		return;
 	}
 
@@ -281,8 +312,7 @@ void trackEapolMessage(AP_Info &ap, STA_Info &sta, uint8_t *rawFrame, int rawLen
 	if ((int)ev == -1 || !advanceSession(session, ev, rawFrame, rawLen, now)) return;
 
 	if (session.state == ST_DONE) {
-		logBoth(PAL_WHITE, "Handshake captured: %s -> %s", formatMac(sta.mac), ap.ssid[0] ? ap.ssid : formatMac(ap.bssid));
-		ledGreenOn = !ledGreenOn; ledcWrite(2, ledGreenOn ? 255 - ledBrightness : 255);
+		logBoth(TFT_WHITE, "Handshake captured: %s -> %s", formatMac(sta.mac), ap.ssid[0] ? ap.ssid : formatMac(ap.bssid));
 		queueSessionForSave(ap.ssid[0] ? ap.ssid : formatMac(ap.bssid), ap.bssid, sta.mac, ap.beaconRaw, ap.beacon_ts_us, session);
 		bool full = !session.M1.empty() && !session.M2.empty() && !session.M3.empty();
 		sta.sessions.erase(it);
@@ -295,7 +325,12 @@ void startAuthSession(AP_Info &ap, STA_Info &sta, uint8_t *rawFrame, int rawLen,
 		auto existing = sta.sessions.find(SAE_SESSION_KEY);
 		if (existing != sta.sessions.end() && existing->second.sae) return;
 	}
-	sta.pending = unique_ptr<HandshakeSession>(new HandshakeSession());
+	HandshakeSession *session = new(std::nothrow) HandshakeSession();
+	if (!session) {
+		DBG("HandshakeSession alloc failed, heap:%u\n", (unsigned)ESP.getFreeHeap());
+		return;
+	}
+	sta.pending = unique_ptr<HandshakeSession>(session);
 	sta.pending->sae = sae;
 	sta.pending->authReq.assign(rawFrame, rawFrame + rawLen);
 	sta.pending->t_authReq = micros();
@@ -329,7 +364,7 @@ void trackSaeMessage(AP_Info &ap, STA_Info &sta, uint8_t *rawFrame, int rawLen, 
 		sta.pending->t_A1 = micros();
 		sta.pending->lastMsgTime = now;
 		capStaSessions(sta);
-		sta.sessions[SAE_SESSION_KEY] = *sta.pending;
+		sta.sessions[SAE_SESSION_KEY] = std::move(*sta.pending);
 		sta.pendingValid = false;
 		sta.pending.reset();
 		return;
@@ -347,6 +382,28 @@ void trackSaeMessage(AP_Info &ap, STA_Info &sta, uint8_t *rawFrame, int rawLen, 
 	if (!advanceSession(session, ev, rawFrame, rawLen, now)) return;
 }
 
+STA_Info* findOrCreateSTA(AP_Info &ap, const Mac &mac, const char *viaSuffix = "") {
+	STA_Info *sta = findSTA(ap, mac);
+	if (sta || ap.STAs.size() >= 20) return sta;
+	if (!heapHasMargin(sizeof(STA_Info) * 4)) {
+		DBG("STAs.push_back skipped, heap too low, largest:%u\n", (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+		return nullptr;
+	}
+	try {
+		ap.STAs.push_back(STA_Info());
+		sta = &ap.STAs.back();
+		sta->mac = mac;
+		sta->lastScoreUpdate = millis();
+		char staMacBuf[32];
+		snprintf(staMacBuf, sizeof(staMacBuf), "%s", formatMac(mac));
+		log1(TFT_GREENYELLOW, "+ %s AP: %s%s", staMacBuf, ap.ssid[0] ? ap.ssid : formatMac(ap.bssid), viaSuffix);
+	} catch (...) {
+		DBG("STAs.push_back failed, heap:%u largest:%u\n", (unsigned)ESP.getFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+		sta = nullptr;
+	}
+	return sta;
+}
+
 void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 	uint8_t *buf = pkt->payload;
 	// Must check before touching buf[0]/computing len: payload is malloc'd to exactly
@@ -359,6 +416,7 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 
 	int rssi = pkt->rx_ctrl.rssi;
 	packetCounts::packetCount++;
+	packetCounts::processedPacketCount++;
 	packetCounts::rssiTmp += rssi;
 	queueRawCapture(buf, len, micros());
 
@@ -371,10 +429,32 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 			xSemaphoreTake(apsMutex, portMAX_DELAY);
 			packetCounts::baCount++;
 			AP_Info *ap = findAP(ra);
+#if STA_DETECT_EXTENDED
+			Mac staMac = ta;
+			if (!ap) { ap = findAP(ta); staMac = ra; }
+#else
 			if (!ap) ap = findAP(ta);
-			if (ap) ap->dataCount++;
+#endif
+			if (ap) {
+				ap->dataCount++;
+#if STA_DETECT_EXTENDED
+				if (!macInvalid(staMac)) findOrCreateSTA(*ap, staMac, " (ba)");
+#endif
+			}
 			xSemaphoreGive(apsMutex);
 		}
+#if STA_DETECT_EXTENDED
+		else if (pktSubtype == 0xA0 && len >= 16) {
+			Mac apBssid, staMac;
+			memcpy(apBssid.data(), buf + 4, 6);
+			memcpy(staMac.data(), buf + 10, 6);
+
+			xSemaphoreTake(apsMutex, portMAX_DELAY);
+			AP_Info *ap = findAP(apBssid);
+			if (ap && !macInvalid(staMac)) findOrCreateSTA(*ap, staMac, " (ps-poll)");
+			xSemaphoreGive(apsMutex);
+		}
+#endif
 		return;
 	}
 
@@ -392,18 +472,18 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 			if (isBroadcast(macTo)) {
 				char fromBuf[40];
 				snprintf(fromBuf, sizeof(fromBuf), "%s", BSSID2NAME(macFrom));
-				log1(PAL_RED, "Deauth Broadcast: %s", fromBuf);
+				log1(TFT_RED, "Deauth Broadcast: %s", fromBuf);
 			} else {
 				MacNamePair names = resolveMacNames(macFrom, macTo);
-				log1(PAL_RED, "Deauth: %s -> %s", names.from, names.to);
+				log1(TFT_RED, "Deauth: %s -> %s", names.from, names.to);
 			}
 
 			uint16_t reason = (len >= 26) ? (buf[24] | (buf[25] << 8)) : 0;
 			if (reason == 15 || reason == 2) {
-				bool fromAP = findAP(macFrom) != nullptr;
-				Mac apBssid = fromAP ? macFrom : macTo;
-				Mac staMac  = fromAP ? macTo   : macFrom;
-				AP_Info *ap = findAP(apBssid);
+				AP_Info *apFrom = findAP(macFrom);
+				bool fromAP = apFrom != nullptr;
+				Mac staMac = fromAP ? macTo : macFrom;
+				AP_Info *ap = fromAP ? apFrom : findAP(macTo);
 				STA_Info *sta = (ap && !macInvalid(staMac)) ? findSTA(*ap, staMac) : nullptr;
 				if (ap && sta) {
 					bool waitingOnM3 = false;
@@ -411,15 +491,24 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 						if (kv.second.state == ST_M2) { waitingOnM3 = true; break; }
 					}
 					if (waitingOnM3) {
-						logBoth(PAL_RED, "Wrong password (deauth reason %d): %s", reason, ap->ssid[0] ? ap->ssid : formatMac(ap->bssid));
+						logBoth(TFT_RED, "Wrong password (deauth reason %d): %s", reason, ap->ssid[0] ? ap->ssid : formatMac(ap->bssid));
 					}
 				}
 			}
 		}
 		else if (pktSubtype == 0x80) {
+			if (len < 36) {
+				xSemaphoreGive(apsMutex);
+				return;
+			}
 			AP_Info *ap = findAP(macFrom);
 			if (!ap) {
 				if (APs.size() >= 40) { xSemaphoreGive(apsMutex); return; }
+				if (!heapHasMargin(sizeof(AP_Info) * 4)) {
+					DBG("APs.push_back skipped, heap too low, largest:%u\n", (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+					xSemaphoreGive(apsMutex);
+					return;
+				}
 				try {
 					APs.push_back(AP_Info());
 				} catch (...) {
@@ -428,7 +517,6 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 					return;
 				}
 				ap = &APs.back();
-				try { ap->STAs.reserve(4); } catch (...) {}
 				ap->bssid = macFrom;
 				ap->channel = parseChannel(buf, len, channels[channelIndex]);
 				parseSSID(buf, len, 36, ap->ssid);
@@ -436,11 +524,10 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 				ap->ht40Direction = decideHt40Direction(ap->channel);
 				ap->lastScoreUpdate = millis();
 				channelBoredom[channelIndex] = 0;
-				log1(PAL_GREENYELLOW, "+ %s Ch:%d", ap->ssid[0] ? ap->ssid : formatMac(ap->bssid), ap->channel);
+				log1(TFT_GREENYELLOW, "+ %s Ch:%d", ap->ssid[0] ? ap->ssid : formatMac(ap->bssid), ap->channel);
 				if (isWhitelisted(ap->bssid)) ap->ignore = true;
 			}
-			if (ap->beaconRaw.empty()) ap->beaconRaw.assign(buf, buf + len);
-			ap->beacon_ts_us = micros();
+			if (ap->beaconRaw.empty()) { ap->beaconRaw.assign(buf, buf + len); ap->beacon_ts_us = micros(); }
 			procBeacon(*ap, pkt, len);
 			ap->packetCount++;
 			ap->beaconCount++;
@@ -449,22 +536,22 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 		}
 		if (pktSubtype == 0x40) {
 			packetCounts::probeCount++;
-			if (isBroadcast(macTo)) log1(PAL_CYAN, "Probe  Broadcast: %s", formatMac(macFrom));
+			if (isBroadcast(macTo)) log1(TFT_CYAN, "Probe  Broadcast: %s", formatMac(macFrom));
 			else {
 				MacNamePair names = resolveMacNames(macFrom, macTo);
-				log1(PAL_CYAN, "Probe: %s -> %s", names.from, names.to);
+				log1(TFT_CYAN, "Probe: %s -> %s", names.from, names.to);
 			}
 		}
 		else if (pktSubtype == 0x50) {
 			packetCounts::probeCount++;
 			{
 				MacNamePair names = resolveMacNames(macFrom, macTo);
-				log1(PAL_MUTED, "Probe: %s -> %s", names.from, names.to);
+				log1(TFT_SKYBLUE, "Probe: %s -> %s", names.from, names.to);
 			}
 
 			AP_Info *ap = findAP(macFrom);
 			if (!ap) {
-				if (APs.size() < 40) {
+				if (APs.size() < 40 && heapHasMargin(sizeof(AP_Info) * 4)) {
 					bool pushed = true;
 					try {
 						APs.push_back(AP_Info());
@@ -474,7 +561,6 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 					}
 					if (pushed) {
 						ap = &APs.back();
-						try { ap->STAs.reserve(4); } catch (...) {}
 						ap->bssid = macFrom;
 						ap->channel = parseChannel(buf, len, channels[channelIndex]);
 						parseSSID(buf, len, 36, ap->ssid);
@@ -482,7 +568,8 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 						ap->ht40Direction = decideHt40Direction(ap->channel);
 						ap->lastScoreUpdate = millis();
 						channelBoredom[channelIndex] = 0;
-						log1(PAL_GREENYELLOW, "+ %s Ch:%d (probe resp)", ap->ssid[0] ? ap->ssid : formatMac(ap->bssid), ap->channel);
+						log1(TFT_GREENYELLOW, "+ %s Ch:%d (probe resp)", ap->ssid[0] ? ap->ssid : formatMac(ap->bssid), ap->channel);
+						if (isWhitelisted(ap->bssid)) ap->ignore = true;
 					}
 				}
 			} else if (!ap->ssid[0]) {
@@ -490,7 +577,7 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 				parseSSID(buf, len, 36, revealed);
 				if (revealed[0]) {
 					snprintf(ap->ssid, sizeof(ap->ssid), "%s", revealed);
-					log1(PAL_GREENYELLOW, "SSID revealed: %s", ap->ssid);
+					log1(TFT_GREENYELLOW, "SSID revealed: %s", ap->ssid);
 				}
 			}
 			if (ap) {
@@ -504,26 +591,14 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 			uint16_t authSeq = len >= 28 ? (buf[26] | (buf[27] << 8)) : 0xFFFF;
 			{
 				MacNamePair names = resolveMacNames(macFrom, macTo);
-				log1(PAL_ORANGE, "%s Auth: %s -> %s", isSae ? "S" : "O", names.from, names.to);
+				log1(TFT_ORANGE, "%s Auth: %s -> %s", isSae ? "S" : "O", names.from, names.to);
 			}
-			bool fromAP = findAP(macFrom) != nullptr;
-			Mac apBssid = fromAP ? macFrom : macTo;
-			Mac staMac  = fromAP ? macTo   : macFrom;
-			AP_Info *ap = findAP(apBssid);
+			AP_Info *apFrom = findAP(macFrom);
+			bool fromAP = apFrom != nullptr;
+			Mac staMac = fromAP ? macTo : macFrom;
+			AP_Info *ap = fromAP ? apFrom : findAP(macTo);
 			if (ap && !macInvalid(staMac)) {
-				STA_Info *sta = findSTA(*ap, staMac);
-				if (!sta && ap->STAs.size() < 20) {
-					try {
-						ap->STAs.push_back(STA_Info());
-						sta = &ap->STAs.back();
-						sta->mac = staMac;
-						sta->lastScoreUpdate = millis();
-						log1(PAL_GREENYELLOW, "+ %s AP: %s", formatMac(staMac), ap->ssid[0] ? ap->ssid : formatMac(ap->bssid));
-					} catch (...) {
-						DBG("STAs.push_back failed, heap:%u largest:%u\n", (unsigned)ESP.getFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-						sta = nullptr;
-					}
-				}
+				STA_Info *sta = findOrCreateSTA(*ap, staMac);
 				if (sta) {
 					if (!fromAP && authSeq == 1) {
 						startAuthSession(*ap, *sta, buf, len, isSae);
@@ -537,11 +612,15 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 		else if (pktSubtype == 0x00 || pktSubtype == 0x20) {
 			{
 				MacNamePair names = resolveMacNames(macFrom, macTo);
-				log1(PAL_ORANGE, "Assoc: %s -> %s", names.from, names.to);
+				log1(TFT_ORANGE, "Assoc: %s -> %s", names.from, names.to);
 			}
 			AP_Info *ap = findAP(macTo);
 			if (ap && !macInvalid(macFrom)) {
+#if STA_DETECT_EXTENDED
+				STA_Info *sta = findOrCreateSTA(*ap, macFrom, " (assoc)");
+#else
 				STA_Info *sta = findSTA(*ap, macFrom);
+#endif
 				if (sta) {
 					if (!trackPendingEvent(*sta, EV_ASSOC_REQUEST, buf, len)) {
 						auto it = sta->sessions.find(SAE_SESSION_KEY);
@@ -553,11 +632,15 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 		else if (pktSubtype == 0x10 || pktSubtype == 0x30) {
 			{
 				MacNamePair names = resolveMacNames(macFrom, macTo);
-				log1(PAL_ORANGE, "Assoc: %s -> %s", names.from, names.to);
+				log1(TFT_ORANGE, "Assoc: %s -> %s", names.from, names.to);
 			}
 			AP_Info *ap = findAP(macFrom);
 			if (ap && !macInvalid(macTo)) {
+#if STA_DETECT_EXTENDED
+				STA_Info *sta = findOrCreateSTA(*ap, macTo, " (assoc)");
+#else
 				STA_Info *sta = findSTA(*ap, macTo);
+#endif
 				if (sta) {
 					if (!trackPendingEvent(*sta, EV_ASSOC_RESPONSE, buf, len)) {
 						auto it = sta->sessions.find(SAE_SESSION_KEY);
@@ -567,7 +650,7 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 			}
 		}
 	}
-	else if (type == 0x08 && len >= 28) {
+	else if (type == 0x08 && len >= DATA_FRAME_MIN_LEN) {
 		uint8_t pktSubtypeData = buf[0] & 0xF0;
 		int eapolOffset = findEapolOffset(buf, len, pktSubtypeData);
 		if (eapolOffset != -1) {
@@ -578,24 +661,12 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 			Mac staMac  = fromDS ? macTo   : macFrom;
 			AP_Info *ap = findAP(apBssid);
 			if (ap && !macInvalid(staMac)) {
-				STA_Info *sta = findSTA(*ap, staMac);
-				if (!sta && ap->STAs.size() < 20) {
-					try {
-						ap->STAs.push_back(STA_Info());
-						sta = &ap->STAs.back();
-						sta->mac = staMac;
-						sta->lastScoreUpdate = millis();
-						log1(PAL_GREENYELLOW, "+ %s AP: %s", formatMac(staMac), ap->ssid[0] ? ap->ssid : formatMac(ap->bssid));
-					} catch (...) {
-						DBG("STAs.push_back failed, heap:%u largest:%u\n", (unsigned)ESP.getFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-						sta = nullptr;
-					}
-				}
+				STA_Info *sta = findOrCreateSTA(*ap, staMac);
 				if (sta) {
 					EapolKeyInfo info = parseEapolKeyInfo(buf + eapolOffset, len - eapolOffset);
 					if (info.valid) {
 						MacNamePair names = resolveMacNames(macFrom, macTo);
-						logBoth(PAL_GOLD, "%s: %s -> %s", eapolMsgName(info), names.to, names.from);
+						logBoth(TFT_GOLD, "%s: %s -> %s", eapolMsgName(info), names.to, names.from);
 					}
 					trackEapolMessage(*ap, *sta, buf, len, buf + eapolOffset, len - eapolOffset);
 				}
@@ -616,22 +687,16 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 		AP_Info *ap = findAP(apBssid);
 		if (ap && !macInvalid(staMac)) {
 			ap->packetCount++;
-			ap->dataCount++;
-			packetCounts::dataCount++;
-
-			STA_Info *sta = findSTA(*ap, staMac);
-			if (!sta && ap->STAs.size() < 20) {
-				try {
-					ap->STAs.push_back(STA_Info());
-					sta = &ap->STAs.back();
-					sta->mac = staMac;
-					sta->lastScoreUpdate = millis();
-					log1(PAL_GREENYELLOW, "+ %s AP: %s", formatMac(staMac), ap->ssid[0] ? ap->ssid : formatMac(ap->bssid));
-				} catch (...) {
-					DBG("STAs.push_back failed, heap:%u largest:%u\n", (unsigned)ESP.getFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-					sta = nullptr;
-				}
+			// bit 2 of the Data-type subtype nibble means "no frame body" for both
+			// QoS and non-QoS variants (Null/QoS-Null/CF-Poll/CF-Ack-no-data) -- these
+			// are real presence/RSSI signal but carry no payload, so they shouldn't
+			// count toward dataCount, which hop.h reads as a throughput signal.
+			if (!(pktSubtypeData & 0x40)) {
+				ap->dataCount++;
+				packetCounts::dataCount++;
 			}
+
+			STA_Info *sta = findOrCreateSTA(*ap, staMac);
 			if (sta) {
 				sta->packetCount++;
 				sta->rssiTmp += rssi; sta->rssiSamples++;
@@ -644,26 +709,55 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 void IRAM_ATTR onPacket(void *buf, wifi_promiscuous_pkt_type_t type) {
 	wifi_promiscuous_pkt_t *pkt = (wifi_promiscuous_pkt_t*)buf;
 	if (pkt->rx_ctrl.rx_state != 0) return;
+	// Reject malformed driver data before using sig_len for the allocation and copy.
+	// A corrupt length here would otherwise let one bad callback overrun the heap.
+	if (pkt->rx_ctrl.sig_len < 4 || pkt->rx_ctrl.sig_len > 4096) return;
 	quickPeekCounter++;
+	packetCounts::offeredPacketCount++;
+	PacketSlot *slot;
+	bool fromFast = xQueueReceiveFromISR(pktFreeQueueFast, &slot, NULL) == pdTRUE;
+	if (!fromFast && xQueueReceiveFromISR(pktFreeQueueSlow, &slot, NULL) != pdTRUE) {
+		packetCounts::droppedPackets++;
+		return;
+	}
+	slot->fromFastPool = fromFast;
 	int size = sizeof(wifi_pkt_rx_ctrl_t) + pkt->rx_ctrl.sig_len;
-	wifi_promiscuous_pkt_t *copy = (wifi_promiscuous_pkt_t*)malloc(size);
-	if (!copy) return;
-	memcpy(copy, pkt, size);
-	if (!xQueueSendFromISR(pktQueue, &copy, NULL)) { free(copy); packetCounts::droppedPackets++; }
+	memcpy(slot->bytes, pkt, size);
+	if (!xQueueSendFromISR(pktQueue, &slot, NULL)) {
+		xQueueSendFromISR(fromFast ? pktFreeQueueFast : pktFreeQueueSlow, &slot, NULL);
+		packetCounts::droppedPackets++;
+	}
 }
 
 void init_packet_processor() {
 	apsMutex = xSemaphoreCreateMutex();
-	pktQueue = xQueueCreate(512, sizeof(wifi_promiscuous_pkt_t*));
+	pktQueue = xQueueCreate(PACKET_SLOT_FAST_COUNT + PACKET_SLOT_COUNT, sizeof(PacketSlot*));
+	pktFreeQueueFast = xQueueCreate(PACKET_SLOT_FAST_COUNT, sizeof(PacketSlot*));
+	pktFreeQueueSlow = xQueueCreate(PACKET_SLOT_COUNT, sizeof(PacketSlot*));
+	if (!pktQueue || !pktFreeQueueFast || !pktFreeQueueSlow) return;
+	for (size_t i = 0; i < PACKET_SLOT_FAST_COUNT; i++) {
+		PacketSlot *slot = (PacketSlot*)heap_caps_malloc(sizeof(PacketSlot), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+		if (!slot || xQueueSend(pktFreeQueueFast, &slot, 0) != pdTRUE) {
+			if (slot) free(slot);
+			break;
+		}
+	}
+	for (size_t i = 0; i < PACKET_SLOT_COUNT; i++) {
+		PacketSlot *slot = (PacketSlot*)heap_caps_malloc(sizeof(PacketSlot), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+		if (!slot || xQueueSend(pktFreeQueueSlow, &slot, 0) != pdTRUE) {
+			if (slot) free(slot);
+			break;
+		}
+	}
 
-	xTaskCreatePinnedToCore([](void *_) {
-		wifi_promiscuous_pkt_t *pkt;
+	if (xTaskCreatePinnedToCore([](void *_) {
+		PacketSlot *slot;
 		while (1) {
-			while (xQueueReceive(pktQueue, &pkt, 0) == pdTRUE) {
-				handlePacket(pkt);
-				free(pkt);
+			while (xQueueReceive(pktQueue, &slot, 0) == pdTRUE) {
+				handlePacket((wifi_promiscuous_pkt_t*)slot->bytes);
+				xQueueSend(slot->fromFastPool ? pktFreeQueueFast : pktFreeQueueSlow, &slot, portMAX_DELAY);
 			}
 			delay(1);
 		}
-	}, "pkt proc", 3600, NULL, 2, NULL, 0);
+	}, "pkt proc", 3600, NULL, 2, NULL, 0) != pdPASS) DBG("failed to create pkt proc task\n");
 }

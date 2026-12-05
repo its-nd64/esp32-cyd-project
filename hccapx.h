@@ -15,7 +15,7 @@ inline void macToHex(const Mac &m, char *out) {
 	bytesToHex(m.data(), 6, out);
 }
 
-inline void ssidToHex(const vector<uint8_t> &beacon, char *out) {
+inline void ssidToHex(const PsramBytes &beacon, char *out) {
 	out[0] = 0;
 	if (beacon.size() < 38) return;
 	const uint8_t *buf = beacon.data();
@@ -79,7 +79,7 @@ inline bool hc_extractPMKID(const uint8_t *keyData, uint16_t keyDataLen, uint8_t
 	return false;
 }
 
-inline void writePmkidLine(FILE *f, const Mac &apMac, const Mac &staMac, const vector<uint8_t> &beacon, const uint8_t pmkid[16]) {
+inline void writePmkidLine(FILE *f, const Mac &apMac, const Mac &staMac, const PsramBytes &beacon, const uint8_t pmkid[16]) {
 	char apHexBuf[13], staMacHex[13], ssidHex[65], pmkidHex[33];
 	macToHex(apMac, apHexBuf);
 	macToHex(staMac, staMacHex);
@@ -97,7 +97,7 @@ inline int writeHc22000(FILE *f, const HandshakeDump *dump) {
 
 	if (!dump->m2.empty() && (!dump->m1.empty() || !dump->m3.empty())) {
 		int e2Off = hc_findEapolOffset(dump->m2.data(), (int)dump->m2.size());
-		const vector<uint8_t> &nonceSrc = !dump->m3.empty() ? dump->m3 : dump->m1;
+		const PsramBytes &nonceSrc = !dump->m3.empty() ? dump->m3 : dump->m1;
 		int eNOff = hc_findEapolOffset(nonceSrc.data(), (int)nonceSrc.size());
 		if (e2Off != -1 && eNOff != -1) {
 			EapolParsed pN = hc_parseEapolKey(nonceSrc.data() + eNOff, (int)nonceSrc.size() - eNOff);
@@ -114,7 +114,7 @@ inline int writeHc22000(FILE *f, const HandshakeDump *dump) {
 					memcpy(eapolZeroed, dump->m2.data() + e2Off, eapolLen);
 					if (eapolLen >= 97) memset(eapolZeroed + 81, 0, 16);
 					bytesToHex(eapolZeroed, eapolLen, eapolHex);
-					uint8_t mp = (!dump->m3.empty() ? 0x02 : 0x00) | 0x80;
+					uint8_t mp = (!dump->m3.empty() ? 0x02 : 0x00);
 					fprintf(f, "WPA*02*%s*%s*%s*%s*%s*%s*%02x\n",
 						micHex, apHexBuf, staMacHex, ssidHex, anonceHex, eapolHex, mp);
 					written++;

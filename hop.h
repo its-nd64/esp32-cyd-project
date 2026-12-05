@@ -170,7 +170,7 @@ void updateScores() {
 
 	packetCounts::packetCount = packetCounts::beaconCount = packetCounts::deauthCount = packetCounts::probeCount = packetCounts::dataCount = packetCounts::baCount = packetCounts::rssiTmp = 0;
 
-	for (auto &a : APs) if (a.staleVisits >= 5) log1(PAL_RED, "- %s (%d stas)", a.ssid[0] ? a.ssid : formatMac(a.bssid), a.STAs.size());
+	for (auto &a : APs) if (a.staleVisits >= 5) log1(TFT_RED, "- %s (%d stas)", a.ssid[0] ? a.ssid : formatMac(a.bssid), a.STAs.size());
 	APs.erase(std::remove_if(APs.begin(), APs.end(), [](const AP_Info &a){ return a.staleVisits >= 5; }), APs.end());
 
 	for (auto &ap : APs) ap.probeTargeted = false;
@@ -242,24 +242,12 @@ void checkFakeHotAp() {
 	xSemaphoreGive(apsMutex);
 }
 
-int findIncompleteSessionChannel() {
+int checkHandshakeTimeoutsAndFindIncomplete() {
 	xSemaphoreTake(apsMutex, portMAX_DELAY);
+	unsigned long now = millis();
 	int result = -1;
 	for (auto &ap : APs) {
 		bool incomplete = false;
-		for (auto &sta : ap.STAs) if (!sta.sessions.empty() || sta.pendingValid) { incomplete = true; break; }
-		if (!incomplete) continue;
-		for (size_t i = 0; i < channels.size(); i++) if (channels[i] == ap.channel) { result = (int)i; break; }
-		if (result != -1) break;
-	}
-	xSemaphoreGive(apsMutex);
-	return result;
-}
-
-void checkHandshakeTimeouts() {
-	xSemaphoreTake(apsMutex, portMAX_DELAY);
-	unsigned long now = millis();
-	for (auto &ap : APs) {
 		for (auto &sta : ap.STAs) {
 			if (sta.pendingValid && now - sta.pending->lastMsgTime >= 2000) { sta.pendingValid = false; sta.pending.reset(); }
 
@@ -268,16 +256,22 @@ void checkHandshakeTimeouts() {
 				if (now - session.lastMsgTime >= 2000) {
 					if (session.state == ST_M2) {
 						printf("Possible wrong password: %s AP: %s ch:%d\n", formatMac(sta.mac), ap.ssid[0] ? ap.ssid : formatMac(ap.bssid), ap.channel);
-						logBoth(PAL_RED, "Wrong pass?: %s", ap.ssid[0] ? ap.ssid : formatMac(ap.bssid));
+						logBoth(TFT_RED, "Wrong pass?: %s", ap.ssid[0] ? ap.ssid : formatMac(ap.bssid));
 					}
 					DBG("handshake: session for %s on %s timed out in state %d\n", formatMac(sta.mac), ap.ssid[0] ? ap.ssid : formatMac(ap.bssid), (int)session.state);
 					queueSessionForSave(ap.ssid[0] ? ap.ssid : formatMac(ap.bssid), ap.bssid, sta.mac, ap.beaconRaw, ap.beacon_ts_us, session);
 					it = sta.sessions.erase(it);
 				} else ++it;
 			}
+
+			if (sta.pendingValid || !sta.sessions.empty()) incomplete = true;
+		}
+		if (incomplete && result == -1) {
+			for (size_t i = 0; i < channels.size(); i++) if (channels[i] == ap.channel) { result = (int)i; break; }
 		}
 	}
 	xSemaphoreGive(apsMutex);
+	return result;
 }
 
 void doFullSweep() {
@@ -300,15 +294,14 @@ void doFullSweep() {
 }
 
 void init_hop() {
-	xTaskCreatePinnedToCore([](void *_) {
+	if (xTaskCreatePinnedToCore([](void *_) {
 		doFullSweep();
 		hopSched::channelEnteredAt = millis();
 		DBG("hop: initial sweep complete, scheduler starting on ch%d\n", channels[channelIndex]);
 		while (1) {
 			if (hopPaused) { hopSched::belowBestSince = 0; delay(100); continue; }
 
-			checkHandshakeTimeouts();
-			int handshakeChIdx = findIncompleteSessionChannel();
+			int handshakeChIdx = checkHandshakeTimeoutsAndFindIncomplete();
 			if (handshakeChIdx != -1) {
 				if ((size_t)handshakeChIdx != channelIndex) {
 					DBG("hop: reversing ch%d -> ch%d, incomplete handshake session\n", channels[channelIndex], channels[handshakeChIdx]);
@@ -489,9 +482,9 @@ void init_hop() {
 
 			delay(100);
 		}
-	}, "hop", 2800, NULL, 2, NULL, 1);
+	}, "hop", 4500, NULL, 2, NULL, 1) != pdPASS) DBG("failed to create hop task\n");
 
-	xTaskCreatePinnedToCore([](void *_) {
+	if (xTaskCreatePinnedToCore([](void *_) {
 		while (1) {
 			if (!hopPaused && !passiveMode) {
 				xSemaphoreTake(apsMutex, portMAX_DELAY);
@@ -502,7 +495,6 @@ void init_hop() {
 					if (ap.channel != channels[channelIndex]) continue;
 					allActive.push_back(ap.bssid);
 					if (now - ap.lastProbed < PROBE_COOLDOWN_MS) continue;
-					ap.lastProbed = now;
 					targets.push_back(ap.bssid);
 				}
 				xSemaphoreGive(apsMutex);
@@ -533,6 +525,10 @@ void init_hop() {
 						if (i < PROBE_BURST_COUNT - 1) delay(PROBE_BURST_GAP_MS);
 					}
 					if (sentAny) {
+						xSemaphoreTake(apsMutex, portMAX_DELAY);
+						AP_Info *ap = findAP(bssid);
+						if (ap) ap->lastProbed = millis();
+						xSemaphoreGive(apsMutex);
 						hopSched::graceUntil = millis() + sessionGraceMs(apScore, staCount);
 						DBG("probe: sent x%d, ch%d grace extended %lums\n", PROBE_BURST_COUNT, channels[channelIndex], hopSched::graceUntil - millis());
 					}
@@ -591,5 +587,5 @@ void init_hop() {
 			}
 			delay(PROBE_INTERVAL_MS);
 		}
-	}, "probe", 3500, NULL, 2, NULL, 0);
+	}, "probe", 5500, NULL, 2, NULL, 0) != pdPASS) DBG("failed to create probe task\n");
 }

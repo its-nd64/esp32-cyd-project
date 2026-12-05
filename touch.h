@@ -38,7 +38,7 @@ inline bool loadTouchCal() {
 	return true;
 }
 
-void drawTarget(int x, int y, PaletteColor color) {
+void drawTarget(int x, int y, uint16_t color) {
 	if (!xSemaphoreTake(drawSemaphore, portMAX_DELAY)) return;
 	sprite.fillRect(x - 10, y - 1, 20, 2, color);
 	sprite.fillRect(x - 1, y - 10, 2, 20, color);
@@ -73,12 +73,12 @@ void waitForRelease() {
 }
 
 bool sampleCalPoint(int screenX, int screenY, int16_t &rawX, int16_t &rawY) {
-	drawTarget(screenX, screenY, PAL_WHITE);
+	drawTarget(screenX, screenY, TFT_WHITE);
 	while (!ts.touched()) delay(10);
 	delay(50);
 	if (!readRawTouch(rawX, rawY)) return false;
 	waitForRelease();
-	drawTarget(screenX, screenY, PAL_BLACK);
+	drawTarget(screenX, screenY, TFT_BLACK);
 	return true;
 }
 
@@ -105,7 +105,7 @@ void calibrateTouch() {
 	float rawX[3], rawY[3];
 
 	xSemaphoreTake(drawSemaphore, portMAX_DELAY);
-	sprite.fillSprite(PAL_BLACK);
+	sprite.fillSprite(TFT_BLACK);
 	sprite.pushSprite(0, 0);
 	xSemaphoreGive(drawSemaphore);
 
@@ -120,7 +120,7 @@ void calibrateTouch() {
 	saveTouchCal();
 
 	xSemaphoreTake(drawSemaphore, portMAX_DELAY);
-	sprite.fillSprite(PAL_BLACK);
+	sprite.fillSprite(TFT_BLACK);
 	sprite.setCursor(10, 10);
 	sprite.println("Calibration saved");
 	sprite.pushSprite(0, 0);
@@ -176,7 +176,7 @@ void doTap() {
 		if (touchGesture::settingsHit) { settingsIndex = touchGesture::settingsHitIdx; display_draw(); }
 		return;
 	}
-	if (menuIndex == 0) { apSelected = false; ledcWrite(1, hopPaused ? 255 - ledBrightness : 255); }
+	if (menuIndex == 0) { apSelected = false; hopPaused = !hopPaused; ledcWrite(1, hopPaused ? 255 - ledBrightness : 255); }
 	else menuIndex = (menuIndex == 1) ? 2 : 1;
 	display_draw();
 }

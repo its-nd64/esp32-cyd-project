@@ -36,7 +36,7 @@ void loadWhitelist() {
 	f.read((uint8_t*)whitelist, count * sizeof(Mac));
 	f.close();
 	whitelistCount = count;
-	log1(PAL_GREEN, "Loaded %d whitelist entries", (int)whitelistCount);
+	log1(TFT_GREEN, "Loaded %d whitelist entries", (int)whitelistCount);
 }
 
 bool isWhitelisted(const Mac &mac) {
@@ -54,7 +54,7 @@ void whitelistAdd(const Mac &mac) {
 	whitelist[whitelistCount++] = mac;
 	xSemaphoreGive(whitelistMutex);
 	saveWhitelist();
-	logBoth(PAL_GREENYELLOW, "Whitelisted: %s", formatMac(mac));
+	logBoth(TFT_GREENYELLOW, "Whitelisted: %s", formatMac(mac));
 	xSemaphoreTake(apsMutex, portMAX_DELAY);
 	AP_Info *ap = findAP(mac);
 	if (ap) ap->ignore = true;
@@ -69,7 +69,7 @@ void whitelistRemoveByIndex(int idx) {
 	whitelistCount--;
 	xSemaphoreGive(whitelistMutex);
 	saveWhitelist();
-	logBoth(PAL_ORANGE, "Un-whitelisted: %s", formatMac(removed));
+	logBoth(TFT_ORANGE, "Un-whitelisted: %s", formatMac(removed));
 	xSemaphoreTake(apsMutex, portMAX_DELAY);
 	AP_Info *ap = findAP(removed);
 	if (ap) ap->ignore = false;
@@ -99,6 +99,6 @@ void whitelistPrint() {
 }
 
 void init_whitelist() {
-	if (!LittleFS.begin(false)) { DBG("whitelist: LittleFS mount failed\n"); return; }
+	if (!ouiReady && !LittleFS.begin(false)) { DBG("whitelist: LittleFS mount failed\n"); return; }
 	loadWhitelist();
 }

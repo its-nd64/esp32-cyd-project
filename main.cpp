@@ -7,14 +7,12 @@
 #include "types.h"
 #include "whitelist.h"
 #include "packet_proc.h"
+#include "synthetic.h"
 #include "hop.h"
 #include "display.h"
 #include "sd.h"
 #include "mon.h"
 #include "touch.h"
-
-// TODO: utilize rtc fast memory(free 8kb), remember, only for core 0!!!!!!!!!
-// TODO: utilize rtc slow memory(free 8kb), remember, slow af!!!!!!!
 
 
 #define FILTER_MASK (WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_CTRL | WIFI_PROMIS_FILTER_MASK_DATA | WIFI_PROMIS_FILTER_MASK_MISC)
@@ -22,24 +20,56 @@
 
 void init_led() {
 	ledcSetup(1, 5000, 8);
-	ledcSetup(2, 5000, 8);
-	ledcSetup(3, 5000, 8);
 	ledcAttachPin(4, 1);
-	ledcAttachPin(16, 2);
-	ledcAttachPin(17, 3);
 	ledcWrite(1, 255);
-	ledcWrite(2, 255);
-	ledcWrite(3, 255);
 }
 
 void handleSerialCommand(const char *cmd) {
 	printf("Command: '%s'\n", cmd);
-	if (cmd[0] == 'b') { printf("smp_num is now hardcoded, 'b' command disabled\n"); }
+	if (cmd[0] == 't') {
+		const char *arg = cmd + 1;
+		while (*arg == ' ') arg++;
+		if (*arg == 0) {
+			printf("usage: t <ack|ba|beacon-small|beacon-large|data|max|fuzz|all> [seconds]\n");
+			return;
+		}
+		if (!strncmp(arg, "all", 3)) {
+			uint32_t durationSeconds = 6;
+			const char *durationArg = strchr(arg, ' ');
+			if (durationArg) durationSeconds = strtoul(durationArg + 1, nullptr, 10);
+			if (durationSeconds == 0) durationSeconds = 1;
+			if (durationSeconds > 3600) durationSeconds = 3600;
+			runSyntheticAllWorkloads(durationSeconds * 1000UL);
+			return;
+		}
+		SyntheticPacketProfile profile = SYN_BA;
+		if (!strncmp(arg, "ack", 3)) profile = SYN_ACK;
+		else if (!strncmp(arg, "beacon-small", 12)) profile = SYN_BEACON_SMALL;
+		else if (!strncmp(arg, "beacon-large", 12)) profile = SYN_BEACON_LARGE;
+		else if (!strncmp(arg, "data", 4)) profile = SYN_DATA;
+		else if (!strncmp(arg, "max", 3)) profile = SYN_MAX;
+		else if (!strncmp(arg, "fuzz", 4)) profile = SYN_FUZZ;
+		uint32_t durationSeconds = 6;
+		const char *durationArg = strchr(arg, ' ');
+		if (durationArg) durationSeconds = strtoul(durationArg + 1, nullptr, 10);
+		if (durationSeconds == 0) durationSeconds = 1;
+		if (durationSeconds > 3600) durationSeconds = 3600;
+		if (!startSyntheticPacketWorkload(profile, durationSeconds * 1000UL)) printf("synthetic workload already running or failed\n");
+		else printf("synthetic %s started: %us, %u producers on core 1, unlimited\n",
+			syntheticProfileName(profile), (unsigned)durationSeconds,
+			(unsigned)SYNTHETIC_PRODUCER_COUNT);
+	}
 	else if (cmd[0] == 'c') {
 		printf("CRASH NOW!\n"); int *p = new int[10];
 		delete[] p;
 		delete[] p; 
 	} // abort(); assert(0);
+	else if (cmd[0] == 'b') {
+		runSdBenchmark();
+	}
+	else if (cmd[0] == 'l') {
+		runLittleFsBenchmark();
+	}
 }
 
 #define LIGHT_SLEEP_TIMEOUT_MS 15UL * 60 * 1000
@@ -51,20 +81,12 @@ bool lightSleepWasHopPaused = false;
 volatile bool sleepCycleInProgress = false;
 
 void enterLightSleepCycle() {
-	// Guards against the "sleep" task's auto-timeout and the touch task's manual
-	// "Sleep Now" button both calling this at once -- esp_light_sleep_start()/
-	// esp_deep_sleep_start() aren't meant to be entered concurrently from two tasks.
 	if (sleepCycleInProgress) return;
 	sleepCycleInProgress = true;
 
 	DBG("light sleep at %lums (idle %lums)\n", millis(), millis() - lastActivityTime);
-	log1(PAL_GOLD, "Sleeping (idle %lus)", (millis() - lastActivityTime) / 1000);
+	log1(TFT_GOLD, "Sleeping (idle %lus)", (millis() - lastActivityTime) / 1000);
 
-	// hop.h's "hop"/"probe" tasks only check hopPaused, not specPauseTasks -- without this,
-	// they keep calling esp_wifi_set_channel()/esp_wifi_80211_tx() in the window between
-	// esp_wifi_set_promiscuous(false) below and the chip actually going to sleep (and again
-	// right as it wakes), against a WiFi driver that's mid-teardown. Spectrum mode already
-	// sets both flags on entry for the same reason; light sleep needs to as well.
 	lightSleepWasHopPaused = hopPaused;
 	hopPaused = true;
 	specPauseTasks = true;
@@ -88,11 +110,11 @@ void enterLightSleepCycle() {
 		hopPaused = lightSleepWasHopPaused;
 		lastActivityTime = millis();
 		lightSleepWarned = false;
-		skipNextIo0Toggle = true; // the GPIO0 press that woke us also looks like an edge to io0Tick()
+		skipNextIo0Toggle = true;
 		sleepCycleInProgress = false;
 	} else {
 		DBG("deep sleep at %lums (no wake during light sleep window)\n", millis());
-		log1(PAL_RED, "Deep sleeping (no activity)");
+		log1(TFT_RED, "Deep sleeping (no activity)");
 		esp_sleep_enable_ext0_wakeup(GPIO_NUM_0, 0);
 		esp_deep_sleep_start(); // bye!
 	}
@@ -105,30 +127,35 @@ void sleepCycleTick() {
 	if (!lightSleepWarned && idle >= LIGHT_SLEEP_TIMEOUT_MS - 60000) {
 		lightSleepWarned = true;
 		DBG("sleeping in 1min (idle %lums)\n", idle);
-		log1(PAL_RED, "Sleeping in 1 min!");
+		log1(TFT_RED, "Sleeping in 1 min!");
 	}
 
 	if (idle >= LIGHT_SLEEP_TIMEOUT_MS) enterLightSleepCycle();
 }
 
 void check_crash() {
-	if (crashInfo.magic == 0xBADFFFF) {
-		sprite.fillSprite(PAL_BLACK);
+	if (crashInfo.magic == CRASH_MAGIC) {
+		sprite.fillSprite(TFT_BLACK);
 		sprite.setTextSize(1);
 		sprite.setTextWrap(true, false); // lazy af to handle
 
 		crash_snapshot_t &snap = crashInfo.buffer[crashInfo.active];
-		sprite.setTextColor(PAL_RED);
+		sprite.setTextColor(TFT_RED);
 		sprite.printf("THE ESP32 HAS CRASHED! Snapshot at %ums\n", snap.millis);
 
-		sprite.setTextColor(PAL_GOLD);
-		sprite.printf("RAM:%.1f%%(Frag:%.1f%%) Free:%.1fKB/%.1fKB\n\n",
+		sprite.setTextColor(TFT_GOLD);
+		sprite.printf("RAM:%.1f%%(Frag:%.1f%%) Free:%.1fKB/%.1fKB\n",
 			(1.0f - (float)snap.heap / snap.heap_size) * 100.0f,
 			100.0f * (1.0f - (float)snap.largest_free / snap.heap),
 			snap.heap / 1024.0f,
 			snap.heap_size / 1024.0f);
+		sprite.printf("PSRAM:%.1f%%(Frag:%.1f%%) Free:%.1fKB/%.1fKB\n\n",
+			snap.psram_size ? (1.0f - (float)snap.psram_free / snap.psram_size) * 100.0f : 0.0f,
+			snap.psram_free ? 100.0f * (1.0f - (float)snap.psram_largest_free / snap.psram_free) : 0.0f,
+			snap.psram_free / 1024.0f,
+			snap.psram_size / 1024.0f);
 
-		sprite.setTextColor(PAL_WHITE);
+		sprite.setTextColor(TFT_WHITE);
 		sprite.printf("Reason: %s\n", crashInfo.reason);
 		if (crashInfo.assertMsg[0]) sprite.printf("%s\n", crashInfo.assertMsg);
 		sprite.printf("PC:0x%08lx EXCVADDR:0x%08lx\n\n", crashInfo.pc, crashInfo.excvaddr);
@@ -141,7 +168,7 @@ void check_crash() {
 					task_snapshot_t t = sorted[i]; sorted[i] = sorted[j]; sorted[j] = t;
 				}
 
-		sprite.setTextColor(PAL_WHITE);
+		sprite.setTextColor(TFT_WHITE);
 		sprite.println("Name            CPU    Stack  Prio #");
 		sprite.setTextColor(0xC7DE);
 
@@ -149,7 +176,7 @@ void check_crash() {
 			float cpu = sorted[i].cpuPercentCurrent;
 			bool isIdle = strncmp(sorted[i].name, "IDLE", 4) == 0;
 
-			sprite.setTextColor(isIdle ? 0xC7DE : (cpu > 80.0f ? PAL_RED : cpu > 40.0f ? PAL_GOLD : (uint16_t)0xC7DE));
+			sprite.setTextColor(isIdle ? 0xC7DE : (cpu > 80.0f ? TFT_RED : cpu > 40.0f ? TFT_GOLD : (uint16_t)0xC7DE));
 
 			sprite.printf("%-14.14s  %4.4s%%  %-5u  %-2u   %d\n",
 				sorted[i].name,
@@ -171,44 +198,47 @@ void check_crash() {
 					holdTouched = true;
 					holdStart = millis();
 					holdX = x; holdY = y;
-				} else if (abs(x - holdX) <= touchGesture::HOLD_MAX_DRIFT && abs(y - holdY) <= touchGesture::HOLD_MAX_DRIFT) 
+				} else if (abs(x - holdX) <= touchGesture::HOLD_MAX_DRIFT && abs(y - holdY) <= touchGesture::HOLD_MAX_DRIFT) {
 					if (millis() - holdStart >= touchGesture::HOLD_MS) break;
-				else holdTouched = false;
+				} else holdTouched = false;
 			} else holdTouched = false;
 			delay(10);
 		}
+
+		crashInfo.magic = 0;
 	}
 	sprite.setTextWrap(false, false);
 }
 
 void setup() {
+	Serial.begin(115200);
 	esp_task_wdt_init(2147483647, true);
+	psramInit();
 
 	lastActivityTime = millis();
 	if (esp_reset_reason() == ESP_RST_DEEPSLEEP) DBG("woke from deep sleep (cause:%d)\n", (int)esp_sleep_get_wakeup_cause());
 
 	APs.reserve(40);
 	esp_bt_controller_mem_release(ESP_BT_MODE_BTDM);
-	Serial.begin(115200);
 
 	nvs_flash_init();
 	loadSettings();
 
 	init_display();
 	init_mon();
-	delay(100);
+	// delay(100);
 	init_touch();
 
-	xTaskCreatePinnedToCore([](void*) {
+	if (xTaskCreatePinnedToCore([](void*) {
 		while (1) {
 			sleepCycleTick();
 			delay(1000);
 		}
-	}, "sleep", 2500, NULL, 3, NULL, 0);
+	}, "sleep", 2500, NULL, 3, NULL, 0) != pdPASS) DBG("failed to create sleep task\n");
 
 	check_crash();
 
-	xTaskCreatePinnedToCore([](void*) {
+	if (xTaskCreatePinnedToCore([](void*) {
 		while (1) {
 			xSemaphoreTake(monMutex, portMAX_DELAY);
 
@@ -218,9 +248,11 @@ void setup() {
 			s.heap = ESP.getFreeHeap();
 			s.heap_size = ESP.getHeapSize();
 			s.largest_free = ESP.getMaxAllocHeap();
+			s.psram_free = ESP.getFreePsram();
+			s.psram_size = ESP.getPsramSize();
+			s.psram_largest_free = ESP.getMaxAllocPsram();
 			s.millis = millis();
 			UBaseType_t count = validTaskCount;
-			s.taskCount = count < 20 ? count : 20;
 			s.taskCount = count < 20 ? count : 20;
 
 			for (UBaseType_t i = 0; i < s.taskCount; i++) {
@@ -236,26 +268,22 @@ void setup() {
 
 			crashInfo.buffer[next] = s;   // one full struct copy, then flip
 			crashInfo.active = next;
-			crashInfo.magic = 0xBADFFFF;
+			crashInfo.magic = CRASH_MAGIC;
 
 			xSemaphoreGive(monMutex);
 			delay(200);
 		}
-	}, "housekeeper", 2048, NULL, 5, NULL, 0); // our shits which is on core 1 usually crash so core 0 it is
+	}, "housekeeper", 3000, NULL, 5, NULL, 0) != pdPASS) DBG("failed to create housekeeper task\n"); // our shits which is on core 1 usually crash so core 0 it is
 
-	init_touch();
 	init_led();
 	init_settings();
 
-	nvs_flash_init();
-	// esp_netif_init() intentionally omitted: no netif is ever created
-	// (no esp_netif_create_default_wifi_sta()), promiscuous capture + raw
-	// esp_wifi_80211_tx bypass lwIP entirely. Skipping this avoids spawning
-	// lwIP's idle tcpip_task (~2.5KB stack + mailbox) for a stack we never use.
 	esp_event_loop_create_default();
 	wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
 	cfg.ampdu_tx_enable = false;
 	cfg.nvs_enable = false;
+	cfg.static_rx_buf_num = 16;
+	cfg.dynamic_rx_buf_num = 128;
 	cfg.static_tx_buf_num = 2;
 	cfg.dynamic_tx_buf_num = 4;
 	cfg.mgmt_sbuf_num = 8;
@@ -287,16 +315,16 @@ void setup() {
 
 	printf("monitoring started\n");
 
-	xTaskCreatePinnedToCore([](void* _) {
+	if (xTaskCreatePinnedToCore([](void* _) {
 		while (1) {
 			io0Tick();
 			touchGestureTick();
 			delay(20);
 		}
-	}, "touch", 5000, NULL, 3, NULL, 0);
-
-	xTaskCreatePinnedToCore([](void* _) {
+	}, "touch", 7000, NULL, 3, NULL, 0) != pdPASS) DBG("failed to create touch task\n");
+	if (xTaskCreatePinnedToCore([](void* _) {
 		while (1) {
+			if (specPauseTasks && menuIndex != 4) { delay(50); continue; }
 			unsigned long frameStart = micros();
 			display_draw();
 
@@ -311,16 +339,40 @@ void setup() {
 				delay(menuIndex == 0 ? 50 : 200);
 			}
 		}
-	}, "display", 3000, NULL, 3, NULL, 1);
+	}, "display", 6000, NULL, 3, NULL, 1) != pdPASS) DBG("failed to create display task\n");
 
-	xTaskCreatePinnedToCore([](void* _) {
+	if (xTaskCreatePinnedToCore([](void* _) {
 		while (1) {
 			delay(1000);
 			if (specPauseTasks) continue;
 			updateScores();
+
+			static unsigned long lastOffered = 0;
+			static unsigned long lastProcessed = 0;
+			unsigned long currentOffered = packetCounts::offeredPacketCount;
+			unsigned long currentProcessed = packetCounts::processedPacketCount;
+			unsigned long offeredRate = currentOffered - lastOffered;
+			unsigned long processedRate = currentProcessed - lastProcessed;
+			lastOffered = currentOffered;
+			lastProcessed = currentProcessed;
+
+			Serial.printf(
+				"pkt=%u/%u freeFast=%u freeSlow=%u pkt/s=%lu processed/s=%lu drops=%lu "
+				"internal=%u dma=%u dmaMin=%u psram=%u\n",
+				(unsigned)uxQueueMessagesWaiting(pktQueue),
+				(unsigned)uxQueueSpacesAvailable(pktQueue),
+				(unsigned)uxQueueMessagesWaiting(pktFreeQueueFast),
+				(unsigned)uxQueueMessagesWaiting(pktFreeQueueSlow),
+				offeredRate, processedRate,
+				packetCounts::droppedPackets,
+				(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+				(unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+				(unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_DMA),
+				(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM)
+			);
 		}
-	}, "update", 2000, NULL, 3, NULL, 1);
-	xTaskCreatePinnedToCore([](void* _) { // i need a way to still access serial commands while spectrum is active
+	}, "update", 4000, NULL, 3, NULL, 1) != pdPASS) DBG("failed to create update task\n");
+	if (xTaskCreatePinnedToCore([](void* _) { // i need a way to still access serial commands while spectrum is active
 		while (1) {
 			static char serialBuf[32];
 			static int serialLen = 0;
@@ -334,7 +386,6 @@ void setup() {
 			}
 			delay(50);
 		}
-	}, "cmd handler", 2500, NULL, 3, NULL, 1);
-
+	}, "cmd handler", 3500, NULL, 3, NULL, 1) != pdPASS) DBG("failed to create cmd handler task\n");
 }
 void loop() { vTaskDelete(NULL); }
