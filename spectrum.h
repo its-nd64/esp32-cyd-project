@@ -2,6 +2,7 @@
 #include "Arduino.h"
 #include "TFT_eSPI.h"
 #include "types.h"
+#include "esp_heap_caps.h"
 #include "esp_wifi.h"
 #include "hop.h"
 #include "soc/soc.h"
@@ -9,6 +10,7 @@
 #include "soc/dport_access.h"
 #include "soc/rtc.h"
 #include "heap_memory_layout.h"
+#include "nvs.h"
 
 // "i think i let it write too many comments"
 
@@ -55,6 +57,10 @@ extern "C" {
 #define SPEC_TUNE_DEBUG 0
 #define SPEC_WIFI_VIA_LO 0 /////////////////////////////////// TODO:
 #define SPEC_LO_MIN_MHZ 1810 // = specTuneLo()'s own hardware floor
+#define SPEC_LO_ALT_THRESH_MHZ 2210 // specLoDivider() switches its 5/6 ratio here -- conversion
+                                     // gain steps hard at this exact frequency, so anything that
+                                     // interpolates across it (e.g. specFloorGain()) must not blend
+                                     // samples from the two sides
 
 static bool specLoDivider(bool fiveSixths) {
 	unsigned v = ram_chip_i2c_readReg(0x65, 4, 0);
@@ -70,7 +76,7 @@ static bool specLoDivider(bool fiveSixths) {
 // practice, but specRawCapture() still treats it as a failed capture if it does.
 static bool specTuneLo(unsigned mhz) {
 	if (mhz < SPEC_LO_MIN_MHZ || mhz > 2800) return false;
-	bool alt = mhz < 2210;
+	bool alt = mhz < SPEC_LO_ALT_THRESH_MHZ;
 	unsigned pllKhz = mhz * (alt ? 1200u : 1000u);
 	unsigned pllMhz = pllKhz / 1000u;
 	int offset = ((pllKhz % 1000u) * 1024 + 500) / 1000;
@@ -176,7 +182,7 @@ inline int specScrollOneRow() {
 	return specScrollAddr;
 }
 
-static uint16_t specWaterfallPalette[256];
+static uint16_t *specWaterfallPalette;
 static bool specWaterfallPaletteInit = false;
 int32_t spectrumPowerBuf[2][SPEC_BINS_MAX];
 volatile int specActiveBuf = 0;
@@ -225,19 +231,19 @@ static void specGenerateHops() {
 	}
 }
 
-static float specRe[SPEC_FFT_MAX];
-static float specIm[SPEC_FFT_MAX];
-static float specWin[SPEC_FFT_MAX];
-static float specCos[SPEC_FFT_MAX / 2];
-static float specSin[SPEC_FFT_MAX / 2];
-static uint16_t specRev[SPEC_FFT_MAX];
-static uint8_t specOwner[SPEC_BINS_MAX];
-static int16_t specColLo[SPEC_BINS_MAX];
-static int16_t specColHi[SPEC_BINS_MAX];
+static float *specRe;
+static float *specIm;
+static float *specWin;
+static float *specCos;
+static float *specSin;
+static uint16_t *specRev;
+static uint8_t *specOwner;
+static int16_t *specColLo;
+static int16_t *specColHi;
 static int specFftN = 256;
 static float specPowNorm;
 static float specBinsPerMhz;
-static float specBest[SPEC_BINS_MAX];
+static float *specBest;
 
 static void specRawBuildTables() {
 	const float twoPi = 6.28318530717958647692f;
@@ -322,6 +328,139 @@ static inline void specRawSample(uint32_t w, int32_t &re, int32_t &im) {
 #endif
 }
 
+#define SPEC_SPUR_STEP_MHZ 40
+#define SPEC_SPUR_REACH_MHZ 9
+#define SPEC_SPUR_COHERENT 1
+
+#if SPEC_SPUR_COHERENT
+static bool specSpurFit(const uint32_t *w, int hop, float meanRe, float meanIm, float &re, float &im, float &omega) {
+	int n = (specHopMhz[hop] + SPEC_SPUR_STEP_MHZ / 2) / SPEC_SPUR_STEP_MHZ;
+	int rel = n * SPEC_SPUR_STEP_MHZ - specHopMhz[hop];
+	re = im = omega = 0.0f;
+	if (rel == 0 || abs(rel) > SPEC_SPUR_REACH_MHZ) return false;
+	const float nominal = 6.28318530718f * rel / SPEC_RAW_FS_MHZ;
+	const int block = 256;
+	float prevRe = 0.0f, prevIm = 0.0f, accRe = 0.0f, accIm = 0.0f;
+	for (int b = 0; b < SPEC_RAW_SAMPLES / block; b++) {
+		const float dc = cosf(nominal), ds = sinf(nominal);
+		float c = cosf(nominal * b * block), sn = sinf(nominal * b * block);
+		float curRe = 0.0f, curIm = 0.0f;
+		for (int j = b * block; j < (b + 1) * block; j++) {
+			int32_t i, q;
+			specRawSample(w[j], i, q);
+			float xr = (float)i - meanRe;
+			float xi = (float)q - meanIm;
+			curRe += xr * c + xi * sn;
+			curIm += xi * c - xr * sn;
+			float next = c * dc - sn * ds;
+			sn = sn * dc + c * ds;
+			c = next;
+		}
+		if (b) {
+			accRe += curRe * prevRe + curIm * prevIm;
+			accIm += curIm * prevRe - curRe * prevIm;
+		}
+		prevRe = curRe;
+		prevIm = curIm;
+	}
+	omega = nominal + atan2f(accIm, accRe) / block;
+	const float dc = cosf(omega), ds = sinf(omega);
+	const float wc = cosf(6.28318530718f / SPEC_RAW_SAMPLES);
+	const float ws = sinf(6.28318530718f / SPEC_RAW_SAMPLES);
+	float c = 1.0f, sn = 0.0f, hc = 1.0f, hs = 0.0f;
+	for (int j = 0; j < SPEC_RAW_SAMPLES; j++) {
+		int32_t i, q;
+		specRawSample(w[j], i, q);
+		float win = 0.5f - 0.5f * hc;
+		float xr = ((float)i - meanRe) * win;
+		float xi = ((float)q - meanIm) * win;
+		re += xr * c + xi * sn;
+		im += xi * c - xr * sn;
+		float next = c * dc - sn * ds;
+		sn = sn * dc + c * ds;
+		c = next;
+		next = hc * wc - hs * ws;
+		hs = hs * wc + hc * ws;
+		hc = next;
+	}
+	re /= SPEC_RAW_SAMPLES * 0.5f;
+	im /= SPEC_RAW_SAMPLES * 0.5f;
+	return true;
+}
+#endif
+
+#define SPEC_FLOOR_MAX_MHZ 2250
+#define SPEC_FLOOR_STEP_MHZ 8
+#define SPEC_FLOOR_POINTS ((SPEC_FLOOR_MAX_MHZ - SPEC_LO_MIN_MHZ) / SPEC_FLOOR_STEP_MHZ + 1)
+#define SPEC_FLOOR_CAPTURES 16
+#define SPEC_FLOOR_SHAPE 17
+static float specFloor[SPEC_FLOOR_POINTS];
+static float specFloorShape[SPEC_FLOOR_SHAPE];
+static float specFloorRef = 0.0f;
+static bool specFloorDone = false;
+static volatile bool specFloorCalRequested = false;
+static volatile bool specFloorCalAbort = false;
+
+static void specFloorSave() {
+	nvs_handle_t h;
+	if (nvs_open("floorcal", NVS_READWRITE, &h) != ESP_OK) {
+		Serial.println("floor cal: save failed");
+		return;
+	}
+	bool ok = nvs_set_blob(h, "floor", specFloor, sizeof(specFloor)) == ESP_OK &&
+	          nvs_set_blob(h, "shape", specFloorShape, sizeof(specFloorShape)) == ESP_OK &&
+	          nvs_set_blob(h, "ref", &specFloorRef, sizeof(specFloorRef)) == ESP_OK &&
+	          nvs_commit(h) == ESP_OK;
+	nvs_close(h);
+	Serial.println(ok ? "floor cal saved" : "floor cal: save failed");
+}
+
+static void specFloorLoad() {
+	nvs_handle_t h;
+	if (nvs_open("floorcal", NVS_READONLY, &h) != ESP_OK) return;
+	size_t a = sizeof(specFloor), b = sizeof(specFloorShape), c = sizeof(specFloorRef);
+	specFloorDone = nvs_get_blob(h, "floor", specFloor, &a) == ESP_OK && a == sizeof(specFloor) &&
+	                nvs_get_blob(h, "shape", specFloorShape, &b) == ESP_OK && b == sizeof(specFloorShape) &&
+	                nvs_get_blob(h, "ref", &specFloorRef, &c) == ESP_OK && c == sizeof(specFloorRef);
+	nvs_close(h);
+}
+
+void specFloorCalStart() {
+	menuIndex = 4;
+	specFloorCalRequested = true;
+}
+
+void specFloorCalClear() {
+	specFloorCalRequested = false;
+	specFloorCalAbort = true;
+	specFloorDone = false;
+	nvs_handle_t h;
+	if (nvs_open("floorcal", NVS_READWRITE, &h) == ESP_OK) {
+		nvs_erase_all(h);
+		nvs_commit(h);
+		nvs_close(h);
+	}
+	Serial.println("floor cal cleared");
+}
+
+static float specFloorGain(int hop, float mhz) {
+	if (!specFloorDone || specHopMhz[hop] > SPEC_FLOOR_MAX_MHZ) return 1.0f;
+	float pos = constrain((specHopMhz[hop] - SPEC_LO_MIN_MHZ) / (float)SPEC_FLOOR_STEP_MHZ, 0.0f, SPEC_FLOOR_POINTS - 1.0f);
+	int i = min((int)pos, SPEC_FLOOR_POINTS - 2);
+	// The sample at SPEC_LO_ALT_THRESH_MHZ is the first one captured in the other LO
+	// divider mode, so [i, i+1] straddling it means i and i+1 come from different gain
+	// regimes -- blending them would invent a level that was never actually measured.
+	// Snap to whichever endpoint matches this hop's own regime instead.
+	const int altIdx = (SPEC_LO_ALT_THRESH_MHZ - SPEC_LO_MIN_MHZ) / SPEC_FLOOR_STEP_MHZ;
+	if (i + 1 == altIdx) pos = (specHopMhz[hop] < SPEC_LO_ALT_THRESH_MHZ) ? (float)i : (float)(i + 1);
+	float level = specFloor[i] + (specFloor[i + 1] - specFloor[i]) * (pos - i);
+	float o = constrain(mhz - specHopMhz[hop] + SPEC_FLOOR_SHAPE / 2, 0.0f, SPEC_FLOOR_SHAPE - 1.0f);
+	int j = min((int)o, SPEC_FLOOR_SHAPE - 2);
+	float shape = specFloorShape[j] + (specFloorShape[j + 1] - specFloorShape[j]) * (o - j);
+	if (level <= 0.0f || shape <= 0.0f) return 1.0f;
+	return constrain(sqrtf(specFloorRef / (level * shape)), 0.8f, 3.0f);
+}
+
 static void specRawProcess(const uint32_t *w, int hop, int32_t *out) {
 	int64_t sumRe = 0, sumIm = 0;
 	for (int j = 0; j < SPEC_RAW_SAMPLES; j++) {
@@ -332,15 +471,34 @@ static void specRawProcess(const uint32_t *w, int hop, int32_t *out) {
 	}
 	const float meanRe = (float)sumRe / SPEC_RAW_SAMPLES;
 	const float meanIm = (float)sumIm / SPEC_RAW_SAMPLES;
+#if SPEC_SPUR_COHERENT
+	float spurRe, spurIm, spurOmega;
+	const bool spurOn = specSpurFit(w, hop, meanRe, meanIm, spurRe, spurIm, spurOmega);
+	const float spurDc = cosf(spurOmega), spurDs = sinf(spurOmega);
+#endif
 	for (int i = 0; i < SPEC_BINS; i++) specBest[i] = 0.0f;
 	for (int seg = 0; seg < SPEC_RAW_SAMPLES / specFftN; seg++) {
 		const uint32_t *p = w + seg * specFftN;
+#if SPEC_SPUR_COHERENT
+		float spurC = cosf(spurOmega * (seg * specFftN)), spurS = sinf(spurOmega * (seg * specFftN));
+#endif
 		for (int j = 0; j < specFftN; j++) {
 			int32_t re, im;
 			specRawSample(p[j], re, im);
 			int r = specRev[j];
-			specRe[r] = ((float)re - meanRe) * specWin[j];
-			specIm[r] = ((float)im - meanIm) * specWin[j];
+			float xr = (float)re - meanRe;
+			float xi = (float)im - meanIm;
+#if SPEC_SPUR_COHERENT
+			if (spurOn) {
+				xr -= spurRe * spurC - spurIm * spurS;
+				xi -= spurRe * spurS + spurIm * spurC;
+				float next = spurC * spurDc - spurS * spurDs;
+				spurS = spurS * spurDc + spurC * spurDs;
+				spurC = next;
+			}
+#endif
+			specRe[r] = xr * specWin[j];
+			specIm[r] = xi * specWin[j];
 		}
 		specRawFft();
 		{
@@ -369,6 +527,7 @@ static void specRawProcess(const uint32_t *w, int hop, int32_t *out) {
 	for (int i = 0; i < SPEC_BINS; i++) {
 		if (specOwner[i] != hop) continue;
 		float v = sqrtf(specBest[i]) * SPEC_RAW_SCALE;
+		v *= specFloorGain(hop, specStartMhz + (i + 0.5f) * specSpanMhz / SPEC_BINS);
 		out[i] = v > 1023.0f ? 1023 : (int32_t)(v + 0.5f);
 	}
 }
@@ -411,7 +570,7 @@ static void specLutWrite(unsigned addr, uint32_t val) {
 
 static bool specTuneCal(int mhz) {
 	if (mhz < SPEC_LO_MIN_MHZ || mhz > 2800) return false;
-	bool alt = mhz < 2210;
+	bool alt = mhz < SPEC_LO_ALT_THRESH_MHZ;
 	if (specLoDivider(alt)) delayMicroseconds(300);
 	if (mhz >= 2400 && mhz <= 2484) {
 		set_chan_freq_sw_start((uint8_t)(mhz - 2400), 0, 0);
@@ -492,15 +651,155 @@ static bool specHopBlank(int hop, const int32_t *out) {
 	return owns;
 }
 
+#define SPEC_PROFILE 1
+static uint32_t specProfWaitUs, specProfCapUs, specProfProcUs, specProfSweepUs, specProfSweeps;
+static volatile uint32_t specProfDrawUs, specProfDrawMaxUs, specProfDraws;
+
+static void specProfReport() {
+	static uint32_t last = 0;
+	uint32_t now = micros();
+	uint32_t span = now - last;
+	if (span < 1000000 || !specProfSweeps) return;
+	float n = specProfSweeps * 1000.0f;
+	float d = specProfDraws ? specProfDraws * 1000.0f : 1.0f;
+	Serial.printf("sweep %.1f/s %.2fms (wait %.2f cap %.2f fft %.2f) draw %.1f/s %.2fms max %.2fms\n",
+	              specProfSweeps * 1e6f / span, specProfSweepUs / n, specProfWaitUs / n, specProfCapUs / n, specProfProcUs / n,
+	              specProfDraws * 1e6f / span, specProfDrawUs / d, specProfDrawMaxUs / 1000.0f);
+	specProfWaitUs = specProfCapUs = specProfProcUs = specProfSweepUs = specProfSweeps = 0;
+	specProfDrawUs = specProfDrawMaxUs = specProfDraws = 0;
+	last = now;
+}
+
+#define SPEC_MAX_HOLD 0
+#if SPEC_MAX_HOLD
+static int32_t specHold[SPEC_BINS_MAX];
+static int32_t specFrame[SPEC_BINS_MAX];
+static bool specHoldFresh = false;
+static portMUX_TYPE specHoldMux = portMUX_INITIALIZER_UNLOCKED;
+#endif
+
+static void specHoldReset() {
+#if SPEC_MAX_HOLD
+	portENTER_CRITICAL(&specHoldMux);
+	specHoldFresh = false;
+	portEXIT_CRITICAL(&specHoldMux);
+#endif
+}
+
+static bool specLineEmaInit = false;
+
+static int specFloorCompare(const void *a, const void *b) {
+	float x = *(const float *)a, y = *(const float *)b;
+	return x < y ? -1 : x > y ? 1 : 0;
+}
+
+static void specRunFloorCal() {
+	specFloorCalRequested = false;
+	specFloorCalAbort = false;
+	if (!specMemOk) return;
+	float *acc = (float *)heap_caps_malloc(2 * SPEC_FFT_MAX * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	if (!acc) return;
+	float *sorted = acc + SPEC_FFT_MAX;
+	float level[SPEC_FLOOR_POINTS];
+	float shapeSum[SPEC_FLOOR_SHAPE] = {0};
+	int shapeCount[SPEC_FLOOR_SHAPE] = {0};
+	uint32_t start = millis();
+	for (int p = 0; p < SPEC_FLOOR_POINTS; p++) {
+		if (specFloorCalAbort || menuIndex != 4) {
+			Serial.println("floor cal aborted");
+			free(acc);
+			return;
+		}
+		int mhz = SPEC_LO_MIN_MHZ + p * SPEC_FLOOR_STEP_MHZ;
+		for (int k = 0; k < specFftN; k++) acc[k] = 0.0f;
+		int blocks = 0;
+		for (int r = 0; r < SPEC_FLOOR_CAPTURES; r++) {
+			xSemaphoreTake(drawSemaphore, portMAX_DELAY);
+			bool captured = specRawCapture(mhz);
+			xSemaphoreGive(drawSemaphore);
+			if (!captured) continue;
+			int64_t sumRe = 0, sumIm = 0;
+			for (int j = 0; j < SPEC_RAW_SAMPLES; j++) {
+				int32_t re, im;
+				specRawSample(specRawMem[j], re, im);
+				sumRe += re;
+				sumIm += im;
+			}
+			float meanRe = (float)sumRe / SPEC_RAW_SAMPLES;
+			float meanIm = (float)sumIm / SPEC_RAW_SAMPLES;
+			for (int seg = 0; seg < SPEC_RAW_SAMPLES / specFftN; seg++) {
+				for (int j = 0; j < specFftN; j++) {
+					int32_t re, im;
+					specRawSample(specRawMem[seg * specFftN + j], re, im);
+					specRe[specRev[j]] = ((float)re - meanRe) * specWin[j];
+					specIm[specRev[j]] = ((float)im - meanIm) * specWin[j];
+				}
+				specRawFft();
+				for (int k = 0; k < specFftN; k++) acc[k] += specRe[k] * specRe[k] + specIm[k] * specIm[k];
+				blocks++;
+			}
+		}
+		int count = 0;
+		int reach = (int)(8.0f * specBinsPerMhz);
+		for (int k = -reach; k <= reach; k++)
+			if (abs(k) > SPEC_DC_MASK_BINS) sorted[count++] = acc[k & (specFftN - 1)];
+		qsort(sorted, count, sizeof(float), specFloorCompare);
+		float median = blocks && count ? sorted[count / 2] : 0.0f;
+		level[p] = blocks ? median / blocks * specPowNorm * specBinsPerMhz : 0.0f;
+		if (median > 0.0f && mhz >= 2178) {
+			for (int k = -reach; k <= reach; k++) {
+				float off = k / specBinsPerMhz;
+				float spur = fabsf(remainderf(mhz + off, SPEC_SPUR_STEP_MHZ));
+				if (abs(k) <= SPEC_DC_MASK_BINS || spur < 1.0f) continue;
+				int o = constrain((int)lroundf(off) + SPEC_FLOOR_SHAPE / 2, 0, SPEC_FLOOR_SHAPE - 1);
+				shapeSum[o] += acc[k & (specFftN - 1)] / median;
+				shapeCount[o]++;
+			}
+		}
+		delay(1);
+	}
+	free(acc);
+	if (specFloorCalAbort) return;
+	memcpy(specFloor, level, sizeof(specFloor));
+	float total = 0.0f;
+	for (int o = 0; o < SPEC_FLOOR_SHAPE; o++) specFloorShape[o] = shapeCount[o] ? shapeSum[o] / shapeCount[o] : 0.0f;
+	const int mid = SPEC_FLOOR_SHAPE / 2;
+	if (!shapeCount[mid]) specFloorShape[mid] = 0.5f * (specFloorShape[mid - 1] + specFloorShape[mid + 1]);
+	for (int o = 0; o < SPEC_FLOOR_SHAPE; o++) total += specFloorShape[o];
+	for (int o = 0; o < SPEC_FLOOR_SHAPE && total > 0.0f; o++) specFloorShape[o] *= SPEC_FLOOR_SHAPE / total;
+	float top[5];
+	for (int i = 0; i < 5; i++) top[i] = specFloor[SPEC_FLOOR_POINTS - 1 - i];
+	qsort(top, 5, sizeof(float), specFloorCompare);
+	specFloorRef = top[2];
+	specFloorDone = specFloorRef > 0.0f;
+	if (specFloorDone) specFloorSave();
+	for (int p = 0; p < SPEC_FLOOR_POINTS; p++)
+		Serial.printf("floor %d MHz: %.4f\n", SPEC_LO_MIN_MHZ + p * SPEC_FLOOR_STEP_MHZ, specFloor[p]);
+	Serial.printf("floor cal %u ms, ref %.4f\n", (unsigned)(millis() - start), specFloorRef);
+	specLineEmaInit = false;
+	specHoldReset();
+}
+
 void spectrumSweepOnce() {
+	uint32_t sweepStart = micros();
 	int writeIdx = 1 - specActiveBuf;
 	int32_t *out = spectrumPowerBuf[writeIdx];
 	for (int h = 0; h < specHopCount; h++) {
 		bool ok = false;
 		for (int t = 0; specMemOk && !ok && t < 3; t++) {
 			if (t) specRawRadioPrep();
-			if (!specRawCapture(specHopMhz[h])) continue;
+			uint32_t t0 = micros();
+			xSemaphoreTake(drawSemaphore, portMAX_DELAY);
+			uint32_t t1 = micros();
+			bool captured = specRawCapture(specHopMhz[h]);
+			uint32_t t2 = micros();
+			xSemaphoreGive(drawSemaphore);
+			specProfWaitUs += t1 - t0;
+			specProfCapUs += t2 - t1;
+			if (!captured) continue;
+			uint32_t t3 = micros();
 			specRawProcess(specRawMem, h, out);
+			specProfProcUs += micros() - t3;
 			ok = !specHopBlank(h, out);
 		}
 		if (!ok) {
@@ -510,6 +809,18 @@ void spectrumSweepOnce() {
 		}
 	}
 	specActiveBuf = writeIdx;
+#if SPEC_MAX_HOLD
+	portENTER_CRITICAL(&specHoldMux);
+	for (int i = 0; i < SPEC_BINS; i++)
+		if (!specHoldFresh || out[i] > specHold[i]) specHold[i] = out[i];
+	specHoldFresh = true;
+	portEXIT_CRITICAL(&specHoldMux);
+#endif
+	specProfSweepUs += micros() - sweepStart;
+	specProfSweeps++;
+#if SPEC_PROFILE
+	specProfReport();
+#endif
 }
 
 inline uint8_t specLerp8(int x, int x0, int y0, int x1, int y1) {
@@ -674,9 +985,28 @@ static inline int specLteMarkX(int i) {
 }
 
 #define SPEC_EMA_ALPHA 0.25f
-static float specLineEma[SPEC_BINS_MAX];
-static bool specLineEmaInit = false;
-static int32_t specLineSmoothed[SPEC_BINS_MAX];
+static float *specLineEma;
+static int32_t *specLineSmoothed;
+
+static void specAllocPsramBuffers() {
+	if (specRe) return;
+	specWaterfallPalette = (uint16_t*)heap_caps_malloc(256 * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	specRe = (float*)heap_caps_malloc(SPEC_FFT_MAX * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	specIm = (float*)heap_caps_malloc(SPEC_FFT_MAX * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	specWin = (float*)heap_caps_malloc(SPEC_FFT_MAX * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	specCos = (float*)heap_caps_malloc((SPEC_FFT_MAX / 2) * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	specSin = (float*)heap_caps_malloc((SPEC_FFT_MAX / 2) * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	specRev = (uint16_t*)heap_caps_malloc(SPEC_FFT_MAX * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	specOwner = (uint8_t*)heap_caps_malloc(SPEC_BINS_MAX * sizeof(uint8_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	specColLo = (int16_t*)heap_caps_malloc(SPEC_BINS_MAX * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	specColHi = (int16_t*)heap_caps_malloc(SPEC_BINS_MAX * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	specBest = (float*)heap_caps_malloc(SPEC_BINS_MAX * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	specLineEma = (float*)heap_caps_malloc(SPEC_BINS_MAX * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	specLineSmoothed = (int32_t*)heap_caps_malloc(SPEC_BINS_MAX * sizeof(int32_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	if (!specWaterfallPalette || !specRe || !specIm || !specWin || !specCos || !specSin || !specRev ||
+	    !specOwner || !specColLo || !specColHi || !specBest || !specLineEma || !specLineSmoothed)
+		DBG("spectrum: psram alloc for static buffers failed\n");
+}
 
 #ifdef SPEC_CHANNEL_DETECT
 #define SPEC_NOISE_MARGIN 24     // bins must exceed (floor + this) to count as occupied
@@ -692,10 +1022,17 @@ inline int specFreqToChannel(int freqMHz) {
 }
 
 #define SPEC_DOM_COMBINE_SWEEPS 3
-static int32_t specDomHist[SPEC_DOM_COMBINE_SWEEPS][SPEC_BINS_MAX];
+static int32_t (*specDomHist)[SPEC_BINS_MAX];
 static int specDomHistIdx = 0;
 static int specDomHistCount = 0;
-static int32_t specDomCombined[SPEC_BINS_MAX];
+static int32_t *specDomCombined;
+
+static void specAllocDomBuffers() {
+	if (specDomHist) return;
+	specDomHist = (int32_t(*)[SPEC_BINS_MAX])heap_caps_malloc(SPEC_DOM_COMBINE_SWEEPS * SPEC_BINS_MAX * sizeof(int32_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	specDomCombined = (int32_t*)heap_caps_malloc(SPEC_BINS_MAX * sizeof(int32_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	if (!specDomHist || !specDomCombined) DBG("spectrum: psram alloc for dom-channel buffers failed\n");
+}
 
 inline void updateDomCombined(int32_t *smoothed) {
 	for (int i = 0; i < (int)specSpanMhz; i++) specDomHist[specDomHistIdx][i] = smoothed[(2 * i + 1) * SPEC_BINS / (2 * (int)specSpanMhz)];
@@ -845,11 +1182,20 @@ inline DominantChannelResult stableDominantChannel(int32_t *smoothed) {
 
 void drawSpectrum() {
 	if (!specBuf || !specChunkBuf) return;
+	uint32_t drawStart = micros();
 	initSpecWaterfallPalette();
 
 	memset(specBuf, 0, SPEC_SPRITE_W * SPEC_BUF_H);
 
+#if SPEC_MAX_HOLD
+	portENTER_CRITICAL(&specHoldMux);
+	if (specHoldFresh) memcpy(specFrame, specHold, sizeof(specFrame));
+	specHoldFresh = false;
+	portEXIT_CRITICAL(&specHoldMux);
+	int32_t *spectrumPower = specFrame;
+#else
 	int32_t *spectrumPower = spectrumPowerBuf[specActiveBuf];
+#endif
 
 	for (int i = 0; i < SPEC_BINS; i++) {
 		if (!specLineEmaInit) specLineEma[i] = (float)spectrumPower[i];
@@ -995,7 +1341,9 @@ void drawSpectrum() {
 		snprintf(label, sizeof(label), "%d", f / 100);
 		int w = tft.textWidth(label);
 		tft.drawString(label, constrain(x - w / 2, 0, SPEC_SPRITE_W - w) + w / 2, SPEC_BIG_TOP);
+		if (f % 40 == 0) tft.setTextColor(f % 80 == 0 ? SPEC_80MHZ_COLOR : SPEC_40MHZ_COLOR, TFT_BLACK);
 		tryLabel(x, "00");
+		tft.setTextColor(TFT_WHITE, TFT_BLACK);
 	}
 	static const struct { uint16_t mhz10; const char *name; } bands[] = {{18425, "LTE B3 DL"}, {19500, "LTE B1 UL"}, {21400, "LTE B1 DL"}, {24420, "WiFi"}, {25500, "LTE B41 TDD"}};
 	tft.setTextColor(TFT_GOLD, TFT_BLACK);
@@ -1007,7 +1355,7 @@ void drawSpectrum() {
 	}
 	// the multiples of 40mhz(esp 80mhz) have large harmonics(probally crystal and apb bus)
 	for (int f = ((int)specStartMhz + 39) / 40 * 40; f < specStartMhz + specSpanMhz; f += 40) {
-		if (f >= 2400 && f <= 2483) continue;
+		if (f >= 2400 && f <= 2472) continue;
 		int x = specFreqX(f * 10);
 		if (x < 0) continue;
 		tft.setTextColor(f % 80 == 0 ? SPEC_80MHZ_COLOR : SPEC_40MHZ_COLOR, TFT_BLACK);
@@ -1061,6 +1409,10 @@ void drawSpectrum() {
 #else
 	tft.pushImage(0, newRowY, SPEC_SPRITE_W, 1, specChunkBuf, true, specWaterfallPalette);
 #endif
+	uint32_t drawUs = micros() - drawStart;
+	specProfDrawUs += drawUs;
+	if (drawUs > specProfDrawMaxUs) specProfDrawMaxUs = drawUs;
+	specProfDraws++;
 }
 
 inline bool specSweepAllZero() {
@@ -1122,6 +1474,7 @@ inline void restoreNormalDisplayHardware() {
 // resize + rebuild of the range-dependent state.
 static void specReconfigureRange() {
 	specRangeDirty = false;
+	specHoldReset();
 	specSpanMhz = (uint16_t)constrain((int)specSpanMhz, SPEC_SPAN_MIN_MHZ, SPEC_SPAN_MAX_MHZ);
 	specStartMhz = (uint16_t)constrain((int)specStartMhz, SPEC_RANGE_MIN_MHZ, SPEC_RANGE_MAX_MHZ - (int)specSpanMhz);
 
@@ -1228,9 +1581,14 @@ void specZoom(int dir) {
 }
 
 void init_spectrumTask() {
+	specFloorLoad();
 	if (xTaskCreatePinnedToCore([](void *_) {
 		bool wasActive = false;
 		bool wasHopPaused = false;
+		specAllocPsramBuffers();
+#ifdef SPEC_CHANNEL_DETECT
+		specAllocDomBuffers();
+#endif
 		while (1) {
 			bool want = (menuIndex == 4);
 			if (want != wasActive) {
@@ -1266,6 +1624,7 @@ void init_spectrumTask() {
 						}
 					}
 					specRawBuildTables();
+					specHoldReset();
 
 					// Occasionally every bin of the first sweeps reads 0 -- looks like the radio
 					// state (promiscuous teardown / AGC disable) hasn't actually settled despite
@@ -1278,6 +1637,13 @@ void init_spectrumTask() {
 						ram_disable_agc();
 						delay(20); // let promiscuous-mode teardown and AGC disable actually settle
 						specRawRadioPrep();
+
+						if (attempt == 5) {
+							specStartMhz = 2402;
+							specSpanMhz = 80;
+							specGenerateHops();
+							specRawBuildTables();
+						}
 
 						spectrumSweepOnce();
 						if (!specSweepAllZero()) { specRadioOk = true; break; }
@@ -1408,6 +1774,7 @@ void init_spectrumTask() {
 			}
 			if (want) {
 				if (specRangeDirty) specReconfigureRange();
+				if (specFloorCalRequested) specRunFloorCal();
 				spectrumSweepOnce();
 			}
 			else delay(100);

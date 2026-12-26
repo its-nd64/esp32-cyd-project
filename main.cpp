@@ -70,13 +70,10 @@ void handleSerialCommand(const char *cmd) {
 	else if (cmd[0] == 'l') {
 		runLittleFsBenchmark();
 	}
-	// else if (cmd[0] == 's') {
-	// 	specSpurCalStart();
-	// 	printf("spur calibration requested\n");
-	// }
-	// else if (cmd[0] == 'r') {
-	// 	specSpurCalClear();
-	// }
+	else if (cmd[0] == 'f') {
+		if (strstr(cmd, "clear")) specFloorCalClear();
+		else specFloorCalStart();
+	}
 }
 
 #define LIGHT_SLEEP_TIMEOUT_MS 15UL * 60 * 1000
