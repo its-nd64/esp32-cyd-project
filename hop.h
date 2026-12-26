@@ -587,5 +587,5 @@ void init_hop() {
 			}
 			delay(PROBE_INTERVAL_MS);
 		}
-	}, "probe", 5500, NULL, 2, NULL, 0) != pdPASS) DBG("failed to create probe task\n");
+	}, "probe", 4000, NULL, 2, NULL, 0) != pdPASS) DBG("failed to create probe task\n");
 }

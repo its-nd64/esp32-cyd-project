@@ -1,6 +1,7 @@
 #pragma once
 #include "Arduino.h"
 #include "unordered_map"
+#include "types.h" // PsramAllocator
 
 static uint32_t prevRuntime, prevIdle0Runtime, prevIdle1Runtime;
 uint32_t totalRunTime;
@@ -16,7 +17,8 @@ SemaphoreHandle_t monMutex = xSemaphoreCreateMutex();
 // since taskStatusArray's index for a given task can shift whenever the task
 // count changes and the array gets reallocated/repopulated.
 static bool monFirstSample = true;
-static unordered_map<TaskHandle_t, uint32_t> prevTaskRuntime;
+static unordered_map<TaskHandle_t, uint32_t, std::hash<TaskHandle_t>, std::equal_to<TaskHandle_t>,
+	PsramAllocator<std::pair<const TaskHandle_t, uint32_t>>> prevTaskRuntime;
 
 #define STACK_WARN_THRESHOLD_BYTES 256
 #define STACK_WARN_INTERVAL_MS 60000

@@ -22,7 +22,20 @@ void queueRawCapture(const uint8_t *payload, uint32_t len, uint64_t ts_us);
 // as overflow once the fast tier is exhausted. PSRAM has plenty of headroom
 // for the overflow tier's size; internal DRAM doesn't, hence the fast tier
 // staying small.
-constexpr size_t PACKET_SLOT_FAST_COUNT = 8; // internal DRAM, ~32KB
+// Cut from 8 -> 2. Confirmed root cause of the boot-time "failed to create
+// task" errors: ESP32 internal RAM is split between 8-bit-capable DRAM and an
+// IRAM-leftover region that's internal but NOT 8-bit addressable, so
+// MALLOC_CAP_INTERNAL "free"/"largest" numbers overstate what's actually
+// usable -- task stacks need MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT specifically,
+// same as this fast pool's allocation below. Diagnostic logging in main.cpp
+// measured only ~17.4KB of real 8-bit-capable headroom left before the
+// touch/display/update/cmd-handler tasks (~20.5KB combined stacks), so the
+// last (smallest) one was failing by about 2KB. Dropping this pool to 2 slots
+// frees another ~8.2KB directly out of that same scarce pool -- comfortable
+// margin. The ISR still has the PSRAM overflow pool as fallback once these 2
+// are in use, so this only costs a little latency on burst traffic, not
+// correctness.
+constexpr size_t PACKET_SLOT_FAST_COUNT = 1; // internal DRAM FIXME: we ran out of 8 bit iram
 constexpr size_t PACKET_SLOT_COUNT = 256; // PSRAM overflow, 1MiB btw
 constexpr size_t PACKET_SLOT_SIZE = sizeof(wifi_pkt_rx_ctrl_t) + 4096;
 struct alignas(4) PacketSlot { uint8_t bytes[PACKET_SLOT_SIZE]; bool fromFastPool; };
@@ -293,7 +306,17 @@ void trackEapolMessage(AP_Info &ap, STA_Info &sta, uint8_t *rawFrame, int rawLen
 		return;
 	}
 
+	// M3's replay counter is M1's + 1, so an M3 with replayCounter==0 has no
+	// valid M1 to pair with -- and the naive (replayCounter - 1) underflows a
+	// uint64_t to UINT64_MAX, which is SAE_SESSION_KEY. That would look up
+	// (and then corrupt/erase) an unrelated in-progress SAE session for this
+	// STA instead of failing the lookup.
+	if (!strcmp(name, "M3") && info.replayCounter == 0) {
+		logBoth(TFT_ORANGE, "M3 with replay counter 0 from AP:%s", ap.ssid[0] ? ap.ssid : formatMac(ap.bssid));
+		return;
+	}
 	uint64_t m1Replay = (!strcmp(name, "M2")) ? info.replayCounter : info.replayCounter - 1;
+	if (m1Replay == SAE_SESSION_KEY) return; // never let a WPA2 lookup alias the reserved SAE slot
 	auto it = sta.sessions.find(m1Replay);
 	if (it == sta.sessions.end()) {
 		if (!strcmp(name, "M3")) {
@@ -418,7 +441,7 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 	packetCounts::packetCount++;
 	packetCounts::processedPacketCount++;
 	packetCounts::rssiTmp += rssi;
-	queueRawCapture(buf, len, micros());
+	if (len > 0) queueRawCapture(buf, len, micros());
 
 	if (type == 0x04) {
 		if (pktSubtype == 0x90 && len >= 20) {

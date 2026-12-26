@@ -70,6 +70,13 @@ void handleSerialCommand(const char *cmd) {
 	else if (cmd[0] == 'l') {
 		runLittleFsBenchmark();
 	}
+	// else if (cmd[0] == 's') {
+	// 	specSpurCalStart();
+	// 	printf("spur calibration requested\n");
+	// }
+	// else if (cmd[0] == 'r') {
+	// 	specSpurCalClear();
+	// }
 }
 
 #define LIGHT_SLEEP_TIMEOUT_MS 15UL * 60 * 1000
@@ -226,6 +233,7 @@ void setup() {
 
 	init_display();
 	init_mon();
+	DBG("heap after display+mon: internal free=%u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 	// delay(100);
 	init_touch();
 
@@ -307,11 +315,28 @@ void setup() {
 
 	esp_wifi_set_promiscuous(true);
 
+	DBG("heap after wifi+packet_proc: internal free=%u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+
 	init_sd();
+	DBG("heap after sd: internal free=%u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 	init_hop();
+	DBG("heap after hop: internal free=%u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 	init_spectrumTask();
+	DBG("heap after spectrum task: internal free=%u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 	init_oui();
 	init_whitelist();
+	// Task stacks need MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT specifically (pvPortMalloc's
+	// requirement), not just MALLOC_CAP_INTERNAL -- ESP32 internal RAM is split between
+	// 8-bit-capable DRAM and an IRAM-leftover region that is internal but NOT 8-bit
+	// addressable. A "largest free block" reported under MALLOC_CAP_INTERNAL alone can
+	// be sitting entirely in that IRAM-leftover region and be useless for a task stack,
+	// which is exactly the mismatch the earlier log run showed (largest=32756 reported,
+	// yet a 3500B stack still failed to allocate). Logging both masks side by side here
+	// to confirm that split rather than assume it.
+	DBG("heap before 4 tasks: internal free=%u largest(INTERNAL)=%u largest(INTERNAL|8BIT)=%u (need ~20.5KB total, largest single ask is touch's 7000B)\n",
+		(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+		(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+		(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 
 	printf("monitoring started\n");
 
@@ -321,8 +346,17 @@ void setup() {
 			touchGestureTick();
 			delay(20);
 		}
-	}, "touch", 7000, NULL, 3, NULL, 0) != pdPASS) DBG("failed to create touch task\n");
-	if (xTaskCreatePinnedToCore([](void* _) {
+	}, "touch", 5500, NULL, 3, NULL, 0) != pdPASS) {
+		// Previously DBG-only (serial + log2, which only reaches the screen if
+		// debugToLog2 is on): a device running untethered would show no sign at
+		// all that touch input is dead. log1 reaches the always-visible on-screen
+		// log, same channel as every other user-facing event in this app.
+		DBG("failed to create touch task, free=%u largest(INTERNAL)=%u largest(8BIT)=%u\n",
+			(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+			(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+		log1(TFT_RED, "FAILED: touch task (low RAM) - touch input is dead");
+	}
+	bool displayTaskOk = xTaskCreatePinnedToCore([](void* _) {
 		while (1) {
 			if (specPauseTasks && menuIndex != 4) { delay(50); continue; }
 			unsigned long frameStart = micros();
@@ -339,7 +373,31 @@ void setup() {
 				delay(menuIndex == 0 ? 50 : 200);
 			}
 		}
-	}, "display", 6000, NULL, 3, NULL, 1) != pdPASS) DBG("failed to create display task\n");
+	}, "display", 5000, NULL, 3, NULL, 1) == pdPASS;
+	if (!displayTaskOk) {
+		DBG("failed to create display task, free=%u largest(INTERNAL)=%u largest(8BIT)=%u\n",
+			(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+			(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+		// log1() alone wouldn't surface here: the display task is the only thing
+		// that ever calls display_draw(), so if it doesn't exist, nothing will
+		// ever render the on-screen log either -- the screen just stays on
+		// whatever it last showed, with no visible sign anything is wrong.
+		// Draw directly once, bypassing the task, same pattern check_crash()
+		// uses for the crash screen.
+		if (xSemaphoreTake(drawSemaphore, 5000)) {
+			sprite.fillSprite(TFT_BLACK);
+			sprite.setTextSize(1);
+			sprite.setTextWrap(true, false);
+			sprite.setTextColor(TFT_RED);
+			sprite.println("DISPLAY TASK FAILED TO START");
+			sprite.setTextColor(TFT_WHITE);
+			sprite.println("(low internal RAM)");
+			sprite.println("Screen will not update further.");
+			sprite.println("Still capturing in the background -- reboot to retry.");
+			sprite.pushSprite(0, 0);
+			xSemaphoreGive(drawSemaphore);
+		}
+	}
 
 	if (xTaskCreatePinnedToCore([](void* _) {
 		while (1) {
@@ -371,7 +429,12 @@ void setup() {
 				(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM)
 			);
 		}
-	}, "update", 4000, NULL, 3, NULL, 1) != pdPASS) DBG("failed to create update task\n");
+	}, "update", 4000, NULL, 3, NULL, 1) != pdPASS) {
+		DBG("failed to create update task, free=%u largest(INTERNAL)=%u largest(8BIT)=%u\n",
+			(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+			(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+		log1(TFT_RED, "FAILED: update task (low RAM) - scoring/stats frozen");
+	}
 	if (xTaskCreatePinnedToCore([](void* _) { // i need a way to still access serial commands while spectrum is active
 		while (1) {
 			static char serialBuf[32];
@@ -386,6 +449,11 @@ void setup() {
 			}
 			delay(50);
 		}
-	}, "cmd handler", 3500, NULL, 3, NULL, 1) != pdPASS) DBG("failed to create cmd handler task\n");
+	}, "cmd handler", 2500, NULL, 3, NULL, 1) != pdPASS) {
+		DBG("failed to create cmd handler task, free=%u largest(INTERNAL)=%u largest(8BIT)=%u\n",
+			(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+			(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+		log1(TFT_RED, "FAILED: cmd handler task (low RAM) - serial commands dead");
+	}
 }
 void loop() { vTaskDelete(NULL); }

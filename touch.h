@@ -86,16 +86,19 @@ float det3x3(float a, float b, float c, float d, float e, float f, float g, floa
 	return a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
 }
 
-void solveAffine(float x[3], float y[3], float X[3], float Y[3]) {
-	float det = det3x3(x[0], y[0], 1, x[1], y[1], 1, x[2], y[2], 1);
-
-	calA = det3x3(X[0], y[0], 1, X[1], y[1], 1, X[2], y[2], 1) / det;
-	calB = det3x3(x[0], X[0], 1, x[1], X[1], 1, x[2], X[2], 1) / det;
-	calC = det3x3(x[0], y[0], X[0], x[1], y[1], X[1], x[2], y[2], X[2]) / det;
-
-	calD = det3x3(Y[0], y[0], 1, Y[1], y[1], 1, Y[2], y[2], 1) / det;
-	calE = det3x3(x[0], Y[0], 1, x[1], Y[1], 1, x[2], Y[2], 1) / det;
-	calF = det3x3(x[0], y[0], Y[0], x[1], y[1], Y[1], x[2], y[2], Y[2]) / det;
+bool solveAffine(float x[3], float y[3], float X[3], float Y[3]) {
+    float det = det3x3(x[0], y[0], 1, x[1], y[1], 1, x[2], y[2], 1);
+    if (fabsf(det) < 1e-6f) {
+        DBG("touch calibration: degenerate points (det=%.6f), aborting\n", det);
+        return false;
+    }
+    calA = det3x3(X[0], y[0], 1, X[1], y[1], 1, X[2], y[2], 1) / det;
+    calB = det3x3(x[0], X[0], 1, x[1], X[1], 1, x[2], X[2], 1) / det;
+    calC = det3x3(x[0], y[0], X[0], x[1], y[1], X[1], x[2], y[2], X[2]) / det;
+    calD = det3x3(Y[0], y[0], 1, Y[1], y[1], 1, Y[2], y[2], 1) / det;
+    calE = det3x3(x[0], Y[0], 1, x[1], Y[1], 1, x[2], Y[2], 1) / det;
+    calF = det3x3(x[0], y[0], Y[0], x[1], y[1], Y[1], x[2], y[2], Y[2]) / det;
+    return true;
 }
 
 void calibrateTouch() {
@@ -115,7 +118,18 @@ void calibrateTouch() {
 		rawX[i] = rx; rawY[i] = ry;
 	}
 
-	solveAffine(rawX, rawY, screenX, screenY);
+	if (!solveAffine(rawX, rawY, screenX, screenY)) {
+		xSemaphoreTake(drawSemaphore, portMAX_DELAY);
+		sprite.fillSprite(TFT_BLACK);
+		sprite.setCursor(10, 10);
+		sprite.setTextColor(TFT_RED);
+		sprite.println("Calibration failed");
+		sprite.println("(points too close/collinear)");
+		sprite.pushSprite(0, 0);
+		xSemaphoreGive(drawSemaphore);
+		delay(1000);
+		return;
+	}
 	touchCalibrated = true;
 	saveTouchCal();
 
@@ -167,7 +181,9 @@ namespace touchGesture {
 bool touchInputEnabled = true;
 
 void doTap() {
-	if (menuIndex == 4) return;
+	if (menuIndex == 4) {
+		return;
+	}
 	if (menuIndex == 3) {
 		if (touchGesture::pcapBtnHit) { togglePcapCapture(); display_draw(); return; }
 		if (touchGesture::specBtnHit) { menuIndex = 4; display_draw(); return; }
@@ -182,11 +198,22 @@ void doTap() {
 }
 
 void doSwipe(int dir) {
-	if (menuIndex == 4) return;
 	if (menuIndex == 3) { settingsAdjust(dir); display_draw(); return; }
 	apSelected = false;
 	if (menuIndex == 0) menuIndex = (dir < 0) ? 2 : 1;
 	else menuIndex = 0;
+	display_draw();
+}
+
+#define SPEC_PAN_DIR 1
+#define SPEC_ZOOM_DIR 1
+
+void doSpecSwipe(int dx, int dy) {
+	int s = displayFlipped ? 1 : -1;
+	int ux = -s * dy;
+	int uy = s * dx;
+	if (abs(ux) > abs(uy)) specPan((ux < 0 ? 1 : -1) * SPEC_PAN_DIR);
+	else specZoom((uy < 0 ? 1 : -1) * SPEC_ZOOM_DIR);
 	display_draw();
 }
 
@@ -304,7 +331,11 @@ void touchGestureTick() {
 		} else {
 			int dx = x - touchGesture::downX;
 			int dy = y - touchGesture::downY;
-			if (abs(dx) >= touchGesture::SWIPE_MIN_DIST && abs(dy) <= touchGesture::SWIPE_MAX_VERT) doSwipe(dx > 0 ? 1 : -1);
+			if (menuIndex == 4) {
+				int dist = max(abs(dx), abs(dy));
+				if (dist >= 25) doSpecSwipe(dx, dy);
+			}
+			else if (abs(dx) >= touchGesture::SWIPE_MIN_DIST && abs(dy) <= touchGesture::SWIPE_MAX_VERT) doSwipe(dx > 0 ? 1 : -1);
 			else if (touchGesture::tableHit) doTableTap(touchGesture::tableHitChIdx);
 			else doTap();
 		}
@@ -338,12 +369,21 @@ void io0Tick() {
 	int state = digitalRead(0);
 	unsigned long now = millis();
 
-	if (state != io0LastState && now - io0LastChangeTime > 50) {
+	static int rawState = HIGH;
+	if (state != rawState) {
+		rawState = state;
 		io0LastChangeTime = now;
+	}
+
+	if (state != io0LastState && now - io0LastChangeTime >= 30) {
 		io0LastState = state;
 		lastActivityTime = now; // any GPIO0 edge resets the sleep-cycle idle timer
 		if (state == LOW) {
 			if (skipNextIo0Toggle) skipNextIo0Toggle = false;
+			else if (menuIndex == 4) {
+				specToggleLoPreset();
+				display_draw();
+			}
 			else touchInputEnabled = !touchInputEnabled;
 		}
 	}

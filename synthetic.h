@@ -6,12 +6,9 @@ enum SyntheticPacketProfile { SYN_ACK, SYN_BA, SYN_BEACON_SMALL, SYN_BEACON_LARG
 volatile bool syntheticWorkloadRunning = false;
 volatile bool syntheticCaptureSuppress = false;
 constexpr uint8_t SYNTHETIC_PRODUCER_COUNT = 1;
-constexpr uint32_t SYNTHETIC_RATE_LIMIT = 0;
 constexpr size_t SYNTHETIC_RANDOM_STRIP_SIZE = 8192;
 constexpr size_t SYNTHETIC_RANDOM_VARIANTS = 4;
 portMUX_TYPE syntheticRateMux = portMUX_INITIALIZER_UNLOCKED;
-uint32_t syntheticRateWindow = 0;
-uint16_t syntheticRateUsed = 0;
 
 struct SyntheticWorkloadRequest {
 	SyntheticPacketProfile profile;
@@ -71,6 +68,14 @@ size_t buildSyntheticPacket(PacketSlot *slot, SyntheticWorkloadRequest *request,
 		}
 	}
 
+	// Hard cap, independent of whatever the profile table above computed: the
+	// slot only has PACKET_SLOT_SIZE - sizeof(wifi_pkt_rx_ctrl_t) bytes of
+	// payload room. Nothing should ever hit this (SYN_FUZZ tops out at 4095),
+	// but it turns a future off-by-one in the constants above into a truncated
+	// synthetic frame instead of a heap overwrite.
+	constexpr size_t SYNTHETIC_MAX_PAYLOAD = PACKET_SLOT_SIZE - sizeof(wifi_pkt_rx_ctrl_t);
+	if (sigLen > SYNTHETIC_MAX_PAYLOAD) sigLen = SYNTHETIC_MAX_PAYLOAD;
+
 	wifi_promiscuous_pkt_t *pkt = (wifi_promiscuous_pkt_t*)slot->bytes;
 	pkt->rx_ctrl.sig_len = sigLen;
 	pkt->rx_ctrl.rssi = -40;
@@ -95,31 +100,15 @@ size_t buildSyntheticPacket(PacketSlot *slot, SyntheticWorkloadRequest *request,
 	}
 	pkt->payload[0] = frameControl;
 	if (sigLen >= 10) {
-		for (int j = 0; j < 6; j++) {
-			pkt->payload[4 + j] = (uint8_t)(0x10 + j);
-			pkt->payload[10 + j] = (uint8_t)(0x20 + j);
-		}
+		for (int j = 0; j < 6 && 4 + j < sigLen; j++) pkt->payload[4 + j] = (uint8_t)(0x10 + j);
+	}
+	if (sigLen >= 16) {
+		for (int j = 0; j < 6 && 10 + j < sigLen; j++) pkt->payload[10 + j] = (uint8_t)(0x20 + j);
 	}
 	if (sigLen >= 22) {
-		for (int j = 0; j < 6; j++) pkt->payload[16 + j] = (uint8_t)(0x20 + j);
+		for (int j = 0; j < 6 && 16 + j < sigLen; j++) pkt->payload[16 + j] = (uint8_t)(0x20 + j);
 	}
 	return sigLen;
-}
-
-bool claimSyntheticRateToken() {
-	bool granted = false;
-	uint32_t now = millis();
-	portENTER_CRITICAL(&syntheticRateMux);
-	if ((uint32_t)(now - syntheticRateWindow) >= 10) {
-		syntheticRateWindow = now;
-		syntheticRateUsed = 0;
-	}
-	if (syntheticRateUsed < SYNTHETIC_RATE_LIMIT / 100) {
-		syntheticRateUsed++;
-		granted = true;
-	}
-	portEXIT_CRITICAL(&syntheticRateMux);
-	return granted;
 }
 
 void runSyntheticPacketWorkload(SyntheticWorkloadRequest *request) {
@@ -146,7 +135,10 @@ bool startSyntheticPacketWorkload(SyntheticPacketProfile profile, uint32_t durat
 	if (syntheticWorkloadRunning) return false;
 	SyntheticWorkloadRequest *request = new(std::nothrow) SyntheticWorkloadRequest{profile, durationMs, SYNTHETIC_PRODUCER_COUNT, nullptr};
 	if (!request) return false;
-	request->randomStrip = (uint8_t*)heap_caps_malloc(SYNTHETIC_RANDOM_VARIANTS * SYNTHETIC_RANDOM_STRIP_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+	// Moved from MALLOC_CAP_INTERNAL -> MALLOC_CAP_SPIRAM: only ever memcpy'd from inside
+	// buildSyntheticPacket() on a non-ISR task, never touched by DMA or an ISR context, so
+	// there's no reason this needs internal RAM. Frees ~32KB of internal heap.
+	request->randomStrip = (uint8_t*)heap_caps_malloc(SYNTHETIC_RANDOM_VARIANTS * SYNTHETIC_RANDOM_STRIP_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 	if (!request->randomStrip) { delete request; return false; }
 	uint32_t stripSeed = 0x9E3779B9u;
 	for (size_t variant = 0; variant < SYNTHETIC_RANDOM_VARIANTS; variant++) {

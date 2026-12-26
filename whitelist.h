@@ -31,10 +31,23 @@ void loadWhitelist() {
 	File f = LittleFS.open("/whitelist.bin", "r");
 	if (!f) return;
 	uint8_t count = 0;
-	f.read(&count, 1);
+	// Same class of bug as init_oui()'s unchecked f.read(): on a short/corrupt
+	// read, whitelistCount was still set from the file's header byte even
+	// though fewer (or zero) real entries actually landed in whitelist[] --
+	// the unread tail is whatever was already in that global array (stale
+	// entries from a previous load, not fresh garbage, since it's never
+	// freed/reallocated, but still not what the file actually contained).
+	// Treat a short read at either step as "no whitelist loaded" instead of
+	// trusting the header count.
+	if (f.read(&count, 1) != 1) { f.close(); return; }
 	if (count > WHITELIST_MAX) count = WHITELIST_MAX;
-	f.read((uint8_t*)whitelist, count * sizeof(Mac));
+	size_t expected = count * sizeof(Mac);
+	size_t got = f.read((uint8_t*)whitelist, expected);
 	f.close();
+	if (got != expected) {
+		DBG("whitelist: short read (%u/%u bytes), ignoring file\n", (unsigned)got, (unsigned)expected);
+		return;
+	}
 	whitelistCount = count;
 	log1(TFT_GREEN, "Loaded %d whitelist entries", (int)whitelistCount);
 }

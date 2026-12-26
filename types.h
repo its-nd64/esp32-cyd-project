@@ -303,8 +303,20 @@ void init_oui() {
 		f.close();
 		return;
 	}
-	f.read((uint8_t*)ouiTable, size);
+	size_t bytesRead = f.read((uint8_t*)ouiTable, size);
 	f.close();
+	if (bytesRead != size) {
+		// Previously unchecked: a short read left the unread tail of ouiTable as
+		// uninitialized heap_caps_malloc() garbage (never zeroed), but ouiReady
+		// still got set true -- ouiLookupInRam()'s binary search would then run
+		// over partly-garbage records and could silently report a wrong vendor
+		// name (not a crash, just wrong data presented as real). Treat a short
+		// read the same as a failed one.
+		printf("init_oui: short read (%u/%u bytes), vendor lookup disabled\n", (unsigned)bytesRead, (unsigned)size);
+		free(ouiTable);
+		ouiTable = nullptr;
+		return;
+	}
 	ouiRecordCount = size / sizeof(OuiRecord);
 	ouiReady = true;
 	printf("init_oui: %u entries loaded to RAM (%u bytes)\n", (unsigned)ouiRecordCount, (unsigned)size);
@@ -409,9 +421,16 @@ const char* lookupVendor(const Mac &mac) {
 	if (mac[0] & 0x02) return nullptr;
 
 	uint32_t target = ((uint32_t)mac[0] << 16) | ((uint32_t)mac[1] << 8) | mac[2];
-	static thread_local char out[13];
+	// +1 over OuiRecord::vendor's 13 bytes: ouiLookupInRam() memcpy's all 13
+	// vendor bytes verbatim, and oui.bin is not guaranteed to reserve a null
+	// terminator in a full-length (13-char) vendor name. Without this extra
+	// byte, formatMac()'s "%s" on a non-terminated vendor would read past
+	// the end of this thread_local buffer until it happened to hit a zero
+	// byte elsewhere in thread-local storage.
+	static thread_local char out[14];
 
 	if (!ouiLookupInRam(target, out)) return nullptr;
+	out[13] = 0; // force-terminate regardless of what oui.bin actually contains
 	return out;
 }
 
