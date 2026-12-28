@@ -12,8 +12,7 @@
 using namespace std;
 using Mac = array<uint8_t, 6>;
 
-// Custom colors with no standard TFT_eSPI equivalent (previously in palette.h,
-// alongside the removed PAL_* aliases for TFT_eSPI's own named colors).
+// Custom colors with no TFT_eSPI equivalent.
 constexpr uint16_t COLOR_OLIVE     = 0x87E0;
 constexpr uint16_t COLOR_BLUEGREY  = 0xCF7B;
 constexpr uint16_t COLOR_LABEL_BE  = 0xA7FF;
@@ -23,13 +22,10 @@ bool debugMode = true;
 bool debugToLog2 = false;
 
 
-// Timestamp of last user input (GPIO0 button), used to drive the light-sleep
-// / deep-sleep escalation cycle in main.cpp.
+// Last user input, drives the sleep cycle.
 unsigned long lastActivityTime = 0;
 
-// Session-only opt-out for the sleep cycle (settings menu button). Not
-// persisted -- intentionally resets to false on every boot so a forgotten
-// "don't sleep" session doesn't silently disable the safety net forever.
+// Session-only, not persisted.
 bool sleepDisabledThisSession = false;
 #define DBG(fmt, ...) do { if (debugMode) { printf(fmt, ##__VA_ARGS__); if (debugToLog2) log2(TFT_DARKGREY, fmt, ##__VA_ARGS__); } } while (0)
 
@@ -217,12 +213,6 @@ struct AP_Info {
 	                      // dumps; flash-backed beacon store removed (cost 35-42% CPU)
 	uint64_t beacon_ts_us = 0;
 	vector<STA_Info> STAs;
-	// was: extras* extrasPtr = nullptr;
-	// Raw pointer here was never deleted anywhere -- leaked on every AP
-	// eviction in updateScores()'s APs.erase(remove_if(...)). unique_ptr
-	// frees it automatically and moves correctly when the APs vector
-	// reallocates (see tech.h's extras destructor + allocation site for
-	// the matching half of this fix).
 	unique_ptr<extras> extrasPtr;
 };
 
@@ -240,6 +230,8 @@ namespace packetCounts {
 	unsigned long dispPacketCount, dispBeaconCount, dispDeauthCount, dispProbeCount, dispDataCount, dispEapolCount, dispbaCount;
 	int dispRssi;
 }
+// Guards packetCounts, separate from apsMutex to keep the packet path cheap.
+portMUX_TYPE packetCountsMux = portMUX_INITIALIZER_UNLOCKED;
 
 volatile uint32_t quickPeekCounter = 0;
 
@@ -248,11 +240,7 @@ SemaphoreHandle_t apsMutex;
 float channelGrade = 0;
 bool hopPaused = false;
 
-// Cooperative pause for spectrum mode: tasks check this themselves at a safe
-// point (loop top, before taking a mutex / mid write) instead of being hard
-// vTaskSuspend()'d, which could freeze them mid-operation (e.g. holding
-// apsMutex/sdMutex or partway through an SD write) and stall anything
-// waiting on that mutex/file for the whole spectrum session.
+// Cooperative pause, not vTaskSuspend(): never freeze a task holding a mutex.
 volatile bool specPauseTasks = false;
 
 inline bool isBroadcast(const Mac mac) {
@@ -306,12 +294,7 @@ void init_oui() {
 	size_t bytesRead = f.read((uint8_t*)ouiTable, size);
 	f.close();
 	if (bytesRead != size) {
-		// Previously unchecked: a short read left the unread tail of ouiTable as
-		// uninitialized heap_caps_malloc() garbage (never zeroed), but ouiReady
-		// still got set true -- ouiLookupInRam()'s binary search would then run
-		// over partly-garbage records and could silently report a wrong vendor
-		// name (not a crash, just wrong data presented as real). Treat a short
-		// read the same as a failed one.
+		// A short read leaves garbage in ouiTable: treat it as failed.
 		printf("init_oui: short read (%u/%u bytes), vendor lookup disabled\n", (unsigned)bytesRead, (unsigned)size);
 		free(ouiTable);
 		ouiTable = nullptr;
@@ -421,12 +404,7 @@ const char* lookupVendor(const Mac &mac) {
 	if (mac[0] & 0x02) return nullptr;
 
 	uint32_t target = ((uint32_t)mac[0] << 16) | ((uint32_t)mac[1] << 8) | mac[2];
-	// +1 over OuiRecord::vendor's 13 bytes: ouiLookupInRam() memcpy's all 13
-	// vendor bytes verbatim, and oui.bin is not guaranteed to reserve a null
-	// terminator in a full-length (13-char) vendor name. Without this extra
-	// byte, formatMac()'s "%s" on a non-terminated vendor would read past
-	// the end of this thread_local buffer until it happened to hit a zero
-	// byte elsewhere in thread-local storage.
+	// +1: a 13-char vendor name has no terminator.
 	static thread_local char out[14];
 
 	if (!ouiLookupInRam(target, out)) return nullptr;
@@ -491,6 +469,7 @@ typedef struct {
 
 RTC_NOINIT_ATTR struct crash_info_t {
     uint32_t magic;
+    uint32_t panicked;
     volatile uint8_t active;
     crash_snapshot_t buffer[2];
 
@@ -535,6 +514,7 @@ extern "C" void __real_esp_panic_handler(panic_info_t *info);
 extern "C" void __wrap_esp_panic_handler(panic_info_t *info) {
 	ets_printf("looks like someone(me) messed up...\n");
 	crashInfo.magic = CRASH_MAGIC;
+	crashInfo.panicked = CRASH_MAGIC;
 
 	if (info->reason) strlcpy(crashInfo.reason, info->reason, sizeof(crashInfo.reason));
 	else crashInfo.reason[0] = 0;

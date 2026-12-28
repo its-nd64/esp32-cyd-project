@@ -131,7 +131,6 @@ void init_display() {
 	tft.setTextWrap(false);
 	tft.setAttribute(PSRAM_ENABLE, false);
 	sprite.setColorDepth(8);
-	sprite.setAttribute(PSRAM_ENABLE, true);
 	sprite.createSprite(tft.width(), tft.height());
 	sprite.setTextWrap(false);
 	sprite.fillSprite(TFT_BLACK);
@@ -150,15 +149,7 @@ void drawStatsbar() {
 }
 
 void drawChannelTable(size_t startIdx, size_t count, int yOffset, int rowH) {
-	// apCount/staCount/ignoredCount/bestRssi/ignoredFrac/scoreColor/rssiColor below
-	// are all fixed 13-element stack arrays, but only the tableColX/tableColW fill
-	// loop actually bounds its index against 13 -- every other loop in this
-	// function iterates `count` directly. The only call site today always passes
-	// count == channels.size() == 13, so this has never actually overflowed, but
-	// that makes it a silent stack-buffer-overflow landmine for the next caller
-	// or the next time channels.size() changes. Clamping here costs nothing for
-	// the current call site and makes every loop below safe unconditionally.
-	// (count == 0 is guarded too: usableW / count below would otherwise divide by zero.)
+	// Clamp: the column arrays hold 13, and count == 0 would divide by zero.
 	if (count > 13) count = 13;
 	if (count == 0) return;
 
@@ -251,27 +242,15 @@ void drawChannelTable(size_t startIdx, size_t count, int yOffset, int rowH) {
 }
 
 void display_draw() {
-	if (!xSemaphoreTake(drawSemaphore, 5000)) return;
-
-	// specBuf/specChunkBuf alloc+free and the rotation/scroll hardware switch are
-	// now entirely owned by the "spectrum sweep" task in spectrum.h (see
-	// restoreNormalDisplayHardware() and specBufActive's comment there). This
-	// function used to drive that alloc/free itself off menuIndex directly, which
-	// raced with that task: display_draw() can be called synchronously the moment
-	// menuIndex changes (touch.h calls it right after flipping menuIndex, both
-	// entering and leaving spectrum mode), up to ~100ms before the sweep task has
-	// actually switched rotation and reprogrammed the hardware scroll window. That
-	// produced garbled frames on basically every open/close. Gating on
-	// specBufActive instead of menuIndex means a premature call here just skips a
-	// frame -- harmless -- until the sweep task finishes the transition and flips it.
-	bool wantSpectrum = (menuIndex == 4);
-	if (wantSpectrum != specBufActive) {
-		xSemaphoreGive(drawSemaphore);
+	if (menuIndex == 4) {
+		if (specBufActive) drawSpectrum();
 		return;
 	}
 
-	if (menuIndex == 4) {
-		drawSpectrum();
+	if (!xSemaphoreTake(drawSemaphore, 5000)) return;
+
+	// Gate on specBufActive, not menuIndex: the sweep task owns rotation, scroll and buffers.
+	if (specBufActive) {
 		xSemaphoreGive(drawSemaphore);
 		return;
 	}

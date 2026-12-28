@@ -6,7 +6,7 @@
 #define LOG_BUF_BYTES 1920   // was 30*64=1920B raw message storage; this covers
                             // ~20-25 typical entries at once, worst case still
                             // holds several max-length (63-char) messages.
-#define LOG_MSG_MAX 63      // same effective per-message cap as before (63+null)
+#define LOG_MSG_MAX 63
 
 struct LogSlot { uint16_t offset; uint16_t len; uint16_t color; };
 
@@ -35,16 +35,8 @@ static void logRingWriteLocked(LogRingState &r, uint16_t color, const char *msg)
 	uint16_t start = r.writePos;
 	uint16_t end = start + len;
 
-	// Evict every currently-held slot whose byte range overlaps the region we're
-	// about to overwrite. Can't stop at the first non-overlapping slot: writes
-	// wrap, so a slot written just before a wrap has a high byte offset but is
-	// OLDER (in ring order) than a slot written just after the wrap, which has a
-	// low offset -- byte-offset order doesn't always match age order across a
-	// wrap boundary. Scan every held slot and evict up through the last one (in
-	// ring order) that overlaps; a circular queue can only shrink from the
-	// front, so that also evicts any older, non-overlapping slots ahead of it --
-	// a harmless early drop, unlike leaving a slot's bytes silently corrupted by
-	// the memcpy below while its LogSlot is still reported as valid.
+	// Evict through the last overlapping slot in ring order: byte offset does not
+	// always match age across a wrap.
 	int evictThrough = -1;
 	for (int i = 0; i < r.size; i++) {
 		int idx = (r.head + i) % LOG_RING_SIZE;
@@ -67,7 +59,7 @@ static void logRingWriteLocked(LogRingState &r, uint16_t color, const char *msg)
 	r.slots[slotIdx].color = color;
 
 	if (r.size < LOG_RING_SIZE) r.size++;
-	else r.head = (r.head + 1) % LOG_RING_SIZE; // evict oldest for entry-count overflow
+	else r.head = (r.head + 1) % LOG_RING_SIZE;
 }
 
 // Read accessors. Caller must hold the matching mutex for the duration of use.

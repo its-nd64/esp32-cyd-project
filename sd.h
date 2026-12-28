@@ -134,11 +134,7 @@ void openCaptureFileLocked() {
 		unmountSdLocked();
 		return;
 	}
-	// Moved MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL -> MALLOC_CAP_SPIRAM: this is only a libc
-	// setvbuf() stream buffer for fwrite(); the SDSPI/SPI driver does its own DMA buffering
-	// internally, so this buffer is never itself a DMA source/target. Frees 32KB of internal
-	// heap. If SD write throughput regresses (this is the hottest write path in the app),
-	// revert this one allocation back to MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL.
+	// PSRAM is fine: stdio buffer only, never a DMA source. Revert if SD writes slow down.
 	if (!sdWriteBuf) sdWriteBuf = (uint8_t*)heap_caps_malloc(SD_WRITE_BUF_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 	if (sdWriteBuf) setvbuf(capFile, (char*)sdWriteBuf, _IOFBF, SD_WRITE_BUF_SIZE);
 	else DBG("sd write buf alloc failed, capFile using default stdio buffer\n");
@@ -191,12 +187,7 @@ void writeRawCapture(const uint8_t *payload, uint32_t len, uint64_t ts_us) {
 }
 
 void queueRawCapture(const uint8_t *payload, uint32_t len, uint64_t ts_us) {
-	// Deliberately lock-free: this runs on the per-packet hot path, and sdMutex
-	// is held elsewhere across slow blocking I/O (fopen/fwrite/fsync), so
-	// taking it here would stall packet processing on SD latency. haveSD is
-	// volatile so this still observes a fresh value instead of a cached one;
-	// a one-item-late view of card presence/absence is harmless -- the queue
-	// send below is what actually gets checked/retried.
+	// Lock-free on purpose: sdMutex is held across slow I/O.
 	if (!captureEnabled || !haveSD) return;
 	CaptureItem *item = new(std::nothrow) CaptureItem();
 	if (!item) return;
@@ -478,5 +469,5 @@ void init_sd() {
 				xSemaphoreGive(sdMutex);
 			}
 		}
-	}, "sd worker", 9000, NULL, 2, NULL, 1) != pdPASS) DBG("failed to create sd worker task\n");
+	}, "sd worker", 7000, NULL, 2, NULL, 1) != pdPASS) DBG("failed to create sd worker task\n");
 }

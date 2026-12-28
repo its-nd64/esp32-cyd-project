@@ -1,21 +1,17 @@
 #pragma once
 #include "Arduino.h"
 #include "unordered_map"
-#include "types.h" // PsramAllocator
+#include "types.h"
 
 static uint32_t prevRuntime, prevIdle0Runtime, prevIdle1Runtime;
 uint32_t totalRunTime;
 volatile UBaseType_t validTaskCount = 0;
 float cpuUsage0, cpuUsage1;
 TaskStatus_t* taskStatusArray;
-float* taskCpuPercent = nullptr; // parallel to taskStatusArray, same index -- % of the
-                                  // 1s sample window each task actually ran, so "why is
-                                  // core X pegged" narrows to a specific task via 't'
+float* taskCpuPercent = nullptr;   // parallel to taskStatusArray: % of the 1s window each task ran
 SemaphoreHandle_t monMutex = xSemaphoreCreateMutex();
 
-// Keyed by task handle (stable for a task's lifetime) rather than array index,
-// since taskStatusArray's index for a given task can shift whenever the task
-// count changes and the array gets reallocated/repopulated.
+// Keyed by task handle: array indices shift when the task count changes.
 static bool monFirstSample = true;
 static unordered_map<TaskHandle_t, uint32_t, std::hash<TaskHandle_t>, std::equal_to<TaskHandle_t>,
 	PsramAllocator<std::pair<const TaskHandle_t, uint32_t>>> prevTaskRuntime;
@@ -72,9 +68,7 @@ void init_mon() {
 				delay(1000);
 				continue;
 			}
-			// Arrays are sized for orgTaskCount (last successful alloc), which can be
-			// smaller than the live taskCount if a resize just failed above -- always
-			// bound the snapshot to what's actually allocated, never the live count.
+			// Bound by what is allocated (orgTaskCount), not the live task count.
 			const UBaseType_t safeCount = (taskCount < orgTaskCount) ? taskCount : orgTaskCount;
 
 			totalRunTime = portGET_RUN_TIME_COUNTER_VALUE();
@@ -94,10 +88,7 @@ void init_mon() {
 
 				TaskHandle_t h = taskStatusArray[i].xHandle;
 				auto it = prevTaskRuntime.find(h);
-				// First time seeing this handle: seed instead of diffing against 0,
-				// same reasoning as the cpuUsage0/1 first-sample skew -- otherwise
-				// a newly-tracked task reports its whole runtime-since-boot as this
-				// window's percentage.
+				// First sighting: seed, otherwise runtime since boot counts as this window.
 				uint32_t prev = (it != prevTaskRuntime.end()) ? it->second : taskStatusArray[i].ulRunTimeCounter;
 				uint32_t deltaTask = taskStatusArray[i].ulRunTimeCounter - prev;
 				taskCpuPercent[i] = deltaTotal ? ((float)deltaTask / deltaTotal) * 100.0f : 0.0f;

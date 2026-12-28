@@ -68,11 +68,7 @@ size_t buildSyntheticPacket(PacketSlot *slot, SyntheticWorkloadRequest *request,
 		}
 	}
 
-	// Hard cap, independent of whatever the profile table above computed: the
-	// slot only has PACKET_SLOT_SIZE - sizeof(wifi_pkt_rx_ctrl_t) bytes of
-	// payload room. Nothing should ever hit this (SYN_FUZZ tops out at 4095),
-	// but it turns a future off-by-one in the constants above into a truncated
-	// synthetic frame instead of a heap overwrite.
+	// Hard cap to the slot payload size.
 	constexpr size_t SYNTHETIC_MAX_PAYLOAD = PACKET_SLOT_SIZE - sizeof(wifi_pkt_rx_ctrl_t);
 	if (sigLen > SYNTHETIC_MAX_PAYLOAD) sigLen = SYNTHETIC_MAX_PAYLOAD;
 
@@ -80,8 +76,7 @@ size_t buildSyntheticPacket(PacketSlot *slot, SyntheticWorkloadRequest *request,
 	pkt->rx_ctrl.sig_len = sigLen;
 	pkt->rx_ctrl.rssi = -40;
 	if (profile == SYN_FUZZ) {
-		// Reuse a random strip: vary source position and XOR mask per frame
-		// instead of regenerating the whole body with the PRNG every time.
+		// Reuse a random strip with a new offset and XOR mask per frame.
 		uint32_t randomValue = seed;
 		randomValue ^= randomValue << 13; randomValue ^= randomValue >> 17; randomValue ^= randomValue << 5;
 		size_t sourceIndex = randomValue % (SYNTHETIC_RANDOM_STRIP_SIZE - sigLen + 1);
@@ -135,9 +130,6 @@ bool startSyntheticPacketWorkload(SyntheticPacketProfile profile, uint32_t durat
 	if (syntheticWorkloadRunning) return false;
 	SyntheticWorkloadRequest *request = new(std::nothrow) SyntheticWorkloadRequest{profile, durationMs, SYNTHETIC_PRODUCER_COUNT, nullptr};
 	if (!request) return false;
-	// Moved from MALLOC_CAP_INTERNAL -> MALLOC_CAP_SPIRAM: only ever memcpy'd from inside
-	// buildSyntheticPacket() on a non-ISR task, never touched by DMA or an ISR context, so
-	// there's no reason this needs internal RAM. Frees ~32KB of internal heap.
 	request->randomStrip = (uint8_t*)heap_caps_malloc(SYNTHETIC_RANDOM_VARIANTS * SYNTHETIC_RANDOM_STRIP_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 	if (!request->randomStrip) { delete request; return false; }
 	uint32_t stripSeed = 0x9E3779B9u;

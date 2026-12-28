@@ -4,6 +4,7 @@
 #include "nvs_flash.h"
 #include "esp_task_wdt.h"
 #include "esp_sleep.h"
+#include "driver/rtc_io.h"
 #include "types.h"
 #include "whitelist.h"
 #include "packet_proc.h"
@@ -22,6 +23,54 @@ void init_led() {
 	ledcSetup(1, 5000, 8);
 	ledcAttachPin(4, 1);
 	ledcWrite(1, 255);
+}
+
+static int cmpTaskRuntime(const void *x, const void *y) {
+	uint32_t a = ((const TaskStatus_t*)x)->ulRunTimeCounter, b = ((const TaskStatus_t*)y)->ulRunTimeCounter;
+	return a < b ? 1 : a > b ? -1 : 0;
+}
+
+static void dumpTasks(uint32_t windowMs) {
+	const UBaseType_t cap = uxTaskGetNumberOfTasks() + 8;
+	TaskStatus_t *before = (TaskStatus_t*)heap_caps_malloc(2 * cap * sizeof(TaskStatus_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	if (!before) {
+		printf("tasks: no memory\n");
+		return;
+	}
+	TaskStatus_t *now = before + cap;
+	uint32_t t0 = 0, t1 = 0;
+	UBaseType_t n0 = uxTaskGetSystemState(before, cap, &t0);
+	delay(windowMs);
+	UBaseType_t n1 = uxTaskGetSystemState(now, cap, &t1);
+	const uint32_t total = t1 - t0;
+	if (!n0 || !n1 || !total) {
+		printf("tasks: snapshot failed\n");
+		free(before);
+		return;
+	}
+	float load[2] = {0.0f, 0.0f};
+	for (UBaseType_t i = 0; i < n1; i++) {
+		for (UBaseType_t j = 0; j < n0; j++)
+			if (before[j].xTaskNumber == now[i].xTaskNumber) {
+				now[i].ulRunTimeCounter -= before[j].ulRunTimeCounter;
+				break;
+			}
+		if (!strncmp(now[i].pcTaskName, "IDLE", 4)) {
+			int core = now[i].xCoreID == 1 ? 1 : 0;
+			load[core] = max(0.0f, 100.0f - now[i].ulRunTimeCounter * 100.0f / total);
+		}
+	}
+	qsort(now, n1, sizeof(TaskStatus_t), cmpTaskRuntime);
+	printf("tasks %u window %ums core0 %.1f%% core1 %.1f%%\n", (unsigned)n1, (unsigned)windowMs, load[0], load[1]);
+	printf("Name            Core Prio State   CPU%%  StackFree\n");
+	for (UBaseType_t i = 0; i < n1; i++) {
+		const char core = now[i].xCoreID == tskNO_AFFINITY ? '-' : (char)('0' + now[i].xCoreID);
+		const char state = now[i].eCurrentState <= eDeleted ? "XRBSD"[now[i].eCurrentState] : '?';
+		printf("%-15.15s %-4c %-4u %-5c %5.1f%%  %u\n",
+			now[i].pcTaskName, core, (unsigned)now[i].uxCurrentPriority, state,
+			now[i].ulRunTimeCounter * 100.0f / total, (unsigned)now[i].usStackHighWaterMark);
+	}
+	free(before);
 }
 
 void handleSerialCommand(const char *cmd) {
@@ -59,20 +108,53 @@ void handleSerialCommand(const char *cmd) {
 			syntheticProfileName(profile), (unsigned)durationSeconds,
 			(unsigned)SYNTHETIC_PRODUCER_COUNT);
 	}
-	else if (cmd[0] == 'c') {
-		printf("CRASH NOW!\n"); int *p = new int[10];
-		delete[] p;
-		delete[] p; 
-	} // abort(); assert(0);
+	else if (cmd[0] == 's') {
+		int sec = 1;
+		sscanf(cmd + 1, "%d", &sec);
+		dumpTasks(constrain(sec, 1, 10) * 1000);
+	}
 	else if (cmd[0] == 'b') {
 		runSdBenchmark();
 	}
 	else if (cmd[0] == 'l') {
 		runLittleFsBenchmark();
 	}
-	else if (cmd[0] == 'f') {
+	else if (cmd[0] == 'c') {
 		if (strstr(cmd, "clear")) specFloorCalClear();
 		else specFloorCalStart();
+	}
+	else if (cmd[0] == 'x') {
+		int mhz = 2442;
+		sscanf(cmd + 1, "%d", &mhz);
+		if (mhz < SPEC_LO_MIN_MHZ || mhz > SPEC_LO_MAX_MHZ) printf("usage: x [%d..%d]\n", SPEC_LO_MIN_MHZ, SPEC_LO_MAX_MHZ);
+		else specCompareStart(mhz);
+	}
+	else if (cmd[0] == 'p') {
+		int mhz = 2442, msps = 80;
+		sscanf(cmd + 1, "%d %d", &mhz, &msps);
+		if (mhz < SPEC_LO_MIN_MHZ || mhz > SPEC_LO_MAX_MHZ || (msps != 80 && msps != 40 && msps != 16))
+			printf("usage: p [mhz] [80|40|16]\n");
+		else specProbeStart(mhz, msps);
+	}
+	else if (cmd[0] == 'f') {
+		int code = -1;
+		sscanf(cmd + 1, "%d", &code);
+		specSetFilter(code);
+		printf("filter %d\n", code < 0 ? -1 : min(code, 127));
+	}
+	else if (cmd[0] == 'g') {
+		int gain = -1;
+		sscanf(cmd + 1, "%d", &gain);
+		specSetGain(gain);
+		printf("gain %d\n", specManualGain);
+	}
+	else if (cmd[0] == 'm') {
+		int clean = 0;
+		if (sscanf(cmd + 1, "%d", &clean) != 1 || (clean != 0 && clean != 1)) printf("usage: m <0|1>\n");
+		else {
+			specSetClean(clean);
+			printf("mode %s\n", clean ? "clean" : "coverage");
+		}
 	}
 }
 
@@ -94,6 +176,7 @@ void enterLightSleepCycle() {
 	lightSleepWasHopPaused = hopPaused;
 	hopPaused = true;
 	specPauseTasks = true;
+	specSleeping = true;
 	esp_wifi_set_promiscuous(false);
 
 	delay(100);
@@ -101,12 +184,15 @@ void enterLightSleepCycle() {
 	ledcWrite(BL_CHANNEL, 0);
 
 	esp_sleep_enable_ext0_wakeup(GPIO_NUM_0, 0);
+	esp_sleep_enable_ext1_wakeup(1ULL << GPIO_NUM_36, ESP_EXT1_WAKEUP_ALL_LOW);
 	esp_sleep_enable_timer_wakeup(DEEP_SLEEP_TIMEOUT_MS * 1000ULL);
-	esp_light_sleep_start(); // blocks here
+	esp_light_sleep_start();
 
 	esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
 
-	if (cause == ESP_SLEEP_WAKEUP_EXT0) {
+	if (cause == ESP_SLEEP_WAKEUP_EXT0 || cause == ESP_SLEEP_WAKEUP_EXT1) {
+		rtc_gpio_deinit(GPIO_NUM_36);
+		while (cause == ESP_SLEEP_WAKEUP_EXT1 && digitalRead(36) == LOW) delay(10);
 		DBG("light sleep woken at %lums\n", millis());
 		ledcWrite(BL_CHANNEL, lcdBrightness);
 		esp_wifi_set_promiscuous(true);
@@ -114,13 +200,16 @@ void enterLightSleepCycle() {
 		hopPaused = lightSleepWasHopPaused;
 		lastActivityTime = millis();
 		lightSleepWarned = false;
-		skipNextIo0Toggle = true;
+		skipNextIo0Toggle = cause == ESP_SLEEP_WAKEUP_EXT0;
+		specReinit = true;
+		specSleeping = false;
 		sleepCycleInProgress = false;
 	} else {
 		DBG("deep sleep at %lums (no wake during light sleep window)\n", millis());
 		log1(TFT_RED, "Deep sleeping (no activity)");
+		esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
 		esp_sleep_enable_ext0_wakeup(GPIO_NUM_0, 0);
-		esp_deep_sleep_start(); // bye!
+		esp_deep_sleep_start();
 	}
 }
 
@@ -138,12 +227,13 @@ void sleepCycleTick() {
 }
 
 void check_crash() {
-	if (crashInfo.magic == CRASH_MAGIC) {
+	if (crashInfo.magic == CRASH_MAGIC && crashInfo.panicked == CRASH_MAGIC) {
 		sprite.fillSprite(TFT_BLACK);
 		sprite.setTextSize(1);
-		sprite.setTextWrap(true, false); // lazy af to handle
+		sprite.setTextWrap(true, false);
 
-		crash_snapshot_t &snap = crashInfo.buffer[crashInfo.active];
+		crash_snapshot_t &snap = crashInfo.buffer[crashInfo.active & 1];
+		if (snap.taskCount > 20) snap.taskCount = 0;
 		sprite.setTextColor(TFT_RED);
 		sprite.printf("THE ESP32 HAS CRASHED! Snapshot at %ums\n", snap.millis);
 
@@ -209,13 +299,14 @@ void check_crash() {
 			delay(10);
 		}
 
-		crashInfo.magic = 0;
 	}
+	memset((void *)&crashInfo, 0, sizeof(crashInfo));
 	sprite.setTextWrap(false, false);
 }
 
 void setup() {
 	Serial.begin(115200);
+	DBG("reset reason:%d\n", (int)esp_reset_reason());
 	esp_task_wdt_init(2147483647, true);
 	psramInit();
 
@@ -231,7 +322,6 @@ void setup() {
 	init_display();
 	init_mon();
 	DBG("heap after display+mon: internal free=%u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
-	// delay(100);
 	init_touch();
 
 	if (xTaskCreatePinnedToCore([](void*) {
@@ -247,8 +337,8 @@ void setup() {
 		while (1) {
 			xSemaphoreTake(monMutex, portMAX_DELAY);
 
-			uint8_t next = crashInfo.active ^ 1;
-			crash_snapshot_t s{};   // build fresh, don't seed from old buffer — count/order can differ each cycle
+			uint8_t next = (crashInfo.active & 1) ^ 1;
+			crash_snapshot_t s{};
 
 			s.heap = ESP.getFreeHeap();
 			s.heap_size = ESP.getHeapSize();
@@ -267,18 +357,18 @@ void setup() {
 					? ((float)taskStatusArray[i].ulRunTimeCounter / totalRunTime) * 100.0f
 					: 0.0f;
 				s.tasks[i].stackHighWaterMark = taskStatusArray[i].usStackHighWaterMark;
-				s.tasks[i].priority = taskStatusArray[i].uxCurrentPriority;   // added
+				s.tasks[i].priority = taskStatusArray[i].uxCurrentPriority;
 				s.tasks[i].coreId = taskStatusArray[i].xCoreID;
 			}
 
-			crashInfo.buffer[next] = s;   // one full struct copy, then flip
+			crashInfo.buffer[next] = s;
 			crashInfo.active = next;
 			crashInfo.magic = CRASH_MAGIC;
 
 			xSemaphoreGive(monMutex);
 			delay(200);
 		}
-	}, "housekeeper", 3000, NULL, 5, NULL, 0) != pdPASS) DBG("failed to create housekeeper task\n"); // our shits which is on core 1 usually crash so core 0 it is
+	}, "housekeeper", 3000, NULL, 5, NULL, 0) != pdPASS) DBG("failed to create housekeeper task\n");   // crashes are usually on core 1, so core 0 it is
 
 	init_led();
 	init_settings();
@@ -298,7 +388,6 @@ void setup() {
 	esp_wifi_start();
 	applyHt40();
 
-	// menuIndex = 4;
 	init_packet_processor();
 
 	esp_wifi_set_promiscuous_rx_cb(onPacket);
@@ -322,14 +411,7 @@ void setup() {
 	DBG("heap after spectrum task: internal free=%u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 	init_oui();
 	init_whitelist();
-	// Task stacks need MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT specifically (pvPortMalloc's
-	// requirement), not just MALLOC_CAP_INTERNAL -- ESP32 internal RAM is split between
-	// 8-bit-capable DRAM and an IRAM-leftover region that is internal but NOT 8-bit
-	// addressable. A "largest free block" reported under MALLOC_CAP_INTERNAL alone can
-	// be sitting entirely in that IRAM-leftover region and be useless for a task stack,
-	// which is exactly the mismatch the earlier log run showed (largest=32756 reported,
-	// yet a 3500B stack still failed to allocate). Logging both masks side by side here
-	// to confirm that split rather than assume it.
+	// Task stacks need MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT, so log both masks.
 	DBG("heap before 4 tasks: internal free=%u largest(INTERNAL)=%u largest(INTERNAL|8BIT)=%u (need ~20.5KB total, largest single ask is touch's 7000B)\n",
 		(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
 		(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
@@ -343,11 +425,7 @@ void setup() {
 			touchGestureTick();
 			delay(20);
 		}
-	}, "touch", 5500, NULL, 3, NULL, 0) != pdPASS) {
-		// Previously DBG-only (serial + log2, which only reaches the screen if
-		// debugToLog2 is on): a device running untethered would show no sign at
-		// all that touch input is dead. log1 reaches the always-visible on-screen
-		// log, same channel as every other user-facing event in this app.
+	}, "touch", 4000, NULL, 3, NULL, 0) != pdPASS) {
 		DBG("failed to create touch task, free=%u largest(INTERNAL)=%u largest(8BIT)=%u\n",
 			(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
 			(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
@@ -370,17 +448,12 @@ void setup() {
 				delay(menuIndex == 0 ? 50 : 200);
 			}
 		}
-	}, "display", 5000, NULL, 3, NULL, 1) == pdPASS;
+	}, "display", 6000, NULL, 3, NULL, 1) == pdPASS;
 	if (!displayTaskOk) {
 		DBG("failed to create display task, free=%u largest(INTERNAL)=%u largest(8BIT)=%u\n",
 			(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
 			(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-		// log1() alone wouldn't surface here: the display task is the only thing
-		// that ever calls display_draw(), so if it doesn't exist, nothing will
-		// ever render the on-screen log either -- the screen just stays on
-		// whatever it last showed, with no visible sign anything is wrong.
-		// Draw directly once, bypassing the task, same pattern check_crash()
-		// uses for the crash screen.
+		// No display task means nothing else will draw, so draw once directly.
 		if (xSemaphoreTake(drawSemaphore, 5000)) {
 			sprite.fillSprite(TFT_BLACK);
 			sprite.setTextSize(1);
@@ -446,7 +519,7 @@ void setup() {
 			}
 			delay(50);
 		}
-	}, "cmd handler", 2500, NULL, 3, NULL, 1) != pdPASS) {
+	}, "cmd handler", 3000, NULL, 3, NULL, 1) != pdPASS) {
 		DBG("failed to create cmd handler task, free=%u largest(INTERNAL)=%u largest(8BIT)=%u\n",
 			(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
 			(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));

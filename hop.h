@@ -147,9 +147,7 @@ void updateScores() {
 			for (auto &sta : ap.STAs) { sum += sta.score; count++; }
 		}
 
-		// A STA that's gone quiet for 5 straight hop-cycle visits to this
-		// channel is pruned -- same idea and threshold as the AP-level sweep
-		// below, just scoped per-AP since STAs never outlive their AP anyway.
+		// Prune a STA that has been quiet for 5 straight hop-cycle visits to this channel.
 		ap.STAs.erase(std::remove_if(ap.STAs.begin(), ap.STAs.end(), [](const STA_Info &s){ return s.staleVisits >= 5; }), ap.STAs.end());
 	}
 	channelGrade = count ? sum / count : 0;
@@ -157,6 +155,8 @@ void updateScores() {
 	if (!hopPaused) channelBoredom[channelIndex]++;
 	if (channelBoredom[channelIndex] > 60) channelBoredom[channelIndex] = 60;
 
+	// packetCount/rssiTmp are also written before apsMutex is taken: see packetCountsMux.
+	portENTER_CRITICAL(&packetCountsMux);
 	packetCounts::rssi = packetCounts::packetCount ? packetCounts::rssiTmp / (int)packetCounts::packetCount : packetCounts::rssi;
 
 	packetCounts::dispPacketCount = packetCounts::packetCount;
@@ -168,7 +168,9 @@ void updateScores() {
 	packetCounts::dispbaCount = packetCounts::baCount;
 	packetCounts::dispRssi = packetCounts::rssi;
 
-	packetCounts::packetCount = packetCounts::beaconCount = packetCounts::deauthCount = packetCounts::probeCount = packetCounts::dataCount = packetCounts::baCount = packetCounts::rssiTmp = 0;
+	packetCounts::packetCount = packetCounts::rssiTmp = 0;
+	portEXIT_CRITICAL(&packetCountsMux);
+	packetCounts::beaconCount = packetCounts::deauthCount = packetCounts::probeCount = packetCounts::dataCount = packetCounts::baCount = 0;
 
 	for (auto &a : APs) if (a.staleVisits >= 5) log1(TFT_RED, "- %s (%d stas)", a.ssid[0] ? a.ssid : formatMac(a.bssid), a.STAs.size());
 	APs.erase(std::remove_if(APs.begin(), APs.end(), [](const AP_Info &a){ return a.staleVisits >= 5; }), APs.end());
@@ -504,12 +506,7 @@ void init_hop() {
 					float apScore = 0;
 					int staCount = 0;
 					bool sentAny = false;
-					// ap is re-resolved and sendProbe() is called under apsMutex on every
-					// iteration -- previously a single AP_Info* was grabbed once, the mutex
-					// released, then used across the whole burst. updateScores() (separate
-					// task, runs every 1s) can erase/shift APs via APs.erase(remove_if(...)),
-					// which destructs the AP_Info in place (freeing its STAs/beaconRaw
-					// vectors) -- a stale pointer used after that is a use-after-free.
+					// Re-resolve ap under apsMutex each iteration: updateScores() can erase or move APs.
 					for (int i = 0; i < PROBE_BURST_COUNT; i++) {
 						xSemaphoreTake(apsMutex, portMAX_DELAY);
 						AP_Info *ap = findAP(bssid);
@@ -548,9 +545,7 @@ void init_hop() {
 						for (auto &bssid : allActive) {
 							if (hopPaused) break;
 							bool sentAny = false;
-							// same fix as the regular probe burst above -- re-resolve ap and
-							// call sendProbe() under apsMutex on every iteration instead of
-							// holding a pointer across the released mutex.
+							// Re-resolve ap under apsMutex each iteration, as above.
 							for (int i = 0; i < PROBE_BURST_COUNT; i++) {
 								xSemaphoreTake(apsMutex, portMAX_DELAY);
 								AP_Info *ap = findAP(bssid);
@@ -587,5 +582,5 @@ void init_hop() {
 			}
 			delay(PROBE_INTERVAL_MS);
 		}
-	}, "probe", 4000, NULL, 2, NULL, 0) != pdPASS) DBG("failed to create probe task\n");
+	}, "probe", 3500, NULL, 2, NULL, 0) != pdPASS) DBG("failed to create probe task\n");
 }

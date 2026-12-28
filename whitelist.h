@@ -7,15 +7,7 @@
 #define WHITELIST_MAX 32
 Mac whitelist[WHITELIST_MAX];
 uint8_t whitelistCount = 0;
-// isWhitelisted() is called from the pkt-proc task on every beacon/probe-resp;
-// whitelistAdd()/whitelistRemoveByIndex() are called from the touch task on a
-// long-press gesture. Neither side was synchronized before this.
-// Created here (not inside init_whitelist()) because esp_wifi_set_promiscuous(true)
-// is enabled in main.cpp before init_whitelist() runs -- a packet could arrive and
-// call isWhitelisted() in that window, and unlike lookupVendor() (guarded by
-// ouiReady), isWhitelisted() has no "not ready yet" early-out, so the mutex has to
-// already exist by the time the scheduler starts running tasks. Same pattern as
-// mon.h's monMutex.
+// Mutex is created here because packets can call isWhitelisted() before init_whitelist().
 SemaphoreHandle_t whitelistMutex = xSemaphoreCreateMutex();
 
 void saveWhitelist() {
@@ -31,14 +23,7 @@ void loadWhitelist() {
 	File f = LittleFS.open("/whitelist.bin", "r");
 	if (!f) return;
 	uint8_t count = 0;
-	// Same class of bug as init_oui()'s unchecked f.read(): on a short/corrupt
-	// read, whitelistCount was still set from the file's header byte even
-	// though fewer (or zero) real entries actually landed in whitelist[] --
-	// the unread tail is whatever was already in that global array (stale
-	// entries from a previous load, not fresh garbage, since it's never
-	// freed/reallocated, but still not what the file actually contained).
-	// Treat a short read at either step as "no whitelist loaded" instead of
-	// trusting the header count.
+	// Treat a short read as no whitelist loaded.
 	if (f.read(&count, 1) != 1) { f.close(); return; }
 	if (count > WHITELIST_MAX) count = WHITELIST_MAX;
 	size_t expected = count * sizeof(Mac);

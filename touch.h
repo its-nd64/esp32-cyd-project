@@ -217,6 +217,23 @@ void doSpecSwipe(int dx, int dy) {
 	display_draw();
 }
 
+#define SPEC_BAR_W 100
+#define SPEC_BAR_TOUCH_H 24
+#define SPEC_BAR_TOUCH_SLACK 8
+
+bool specBarTap(int col, int row) {
+	const int barX = SPEC_SPRITE_W - SPEC_BAR_W;
+	const int inner = SPEC_BAR_W - 4;
+	if (row >= SPEC_BAR_TOUCH_H || col < barX - SPEC_BAR_TOUCH_SLACK) return false;
+	const int total = SPEC_LO_MAX_MHZ - SPEC_LO_MIN_MHZ;
+	int x = constrain(col - barX - 2, 0, inner - 1);
+	int mhz = SPEC_LO_MIN_MHZ + (2 * x + 1) * total / (2 * inner);
+	specStartMhz = (uint16_t)constrain(mhz - (int)specSpanMhz / 2, SPEC_LO_MIN_MHZ, SPEC_LO_MAX_MHZ - (int)specSpanMhz);
+	specRangeDirty = true;
+	display_draw();
+	return true;
+}
+
 void doHold() {
 	if (menuIndex == 4) { menuIndex = 0; display_draw(); return; }
 	menuIndex = (menuIndex == 3) ? 0 : 3;
@@ -334,6 +351,11 @@ void touchGestureTick() {
 			if (menuIndex == 4) {
 				int dist = max(abs(dx), abs(dy));
 				if (dist >= 25) doSpecSwipe(dx, dy);
+				else {
+					int col = displayFlipped ? 239 - touchGesture::downY : touchGesture::downY;
+					int row = displayFlipped ? touchGesture::downX : 319 - touchGesture::downX;
+					if (!specBarTap(col, row)) specMarkerTap(col);
+				}
 			}
 			else if (abs(dx) >= touchGesture::SWIPE_MIN_DIST && abs(dy) <= touchGesture::SWIPE_MAX_VERT) doSwipe(dx > 0 ? 1 : -1);
 			else if (touchGesture::tableHit) doTableTap(touchGesture::tableHitChIdx);
@@ -359,10 +381,7 @@ bool gpio0HeldForRecal() {
 int io0LastState = HIGH;
 unsigned long io0LastChangeTime = 0;
 
-// Set by enterLightSleepCycle() on an ext0 (GPIO0) wake -- that same button
-// press also looks like a normal edge to io0Tick() below, which would
-// otherwise toggle touchInputEnabled off right as the user wakes the device.
-// Swallow exactly that one edge, then behave normally again.
+// The GPIO0 press that wakes from light sleep must not toggle touch input: swallow one edge.
 volatile bool skipNextIo0Toggle = false;
 
 void io0Tick() {
@@ -390,16 +409,11 @@ void io0Tick() {
 }
 
 void applyRotation() {
-	// tft.setRotation() must be serialized against the "display" task's continuous
-	// tft/sprite SPI traffic in display_draw() (same drawSemaphore that guards every
-	// other tft.* call site) -- calling it unguarded from the "touch" task let the two
-	// tasks drive the SPI peripheral at the same time, which is what was producing the
-	// intermittent SPI write timeout on screen flip.
+	// setRotation() needs drawSemaphore: the display task shares that SPI bus.
 	xSemaphoreTake(drawSemaphore, portMAX_DELAY);
 	tft.setRotation(displayFlipped ? 1 : 3);
 	xSemaphoreGive(drawSemaphore);
-	// ts (touchscreen) is a separate SPI peripheral only ever touched from this same
-	// "touch" task, so no cross-task race here -- no guard needed.
+	// ts is on its own SPI bus and only used by this task.
 	ts.setRotation(displayFlipped ? 3 : 1);
 }
 
