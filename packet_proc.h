@@ -79,86 +79,6 @@ inline void check_device_dhcp(const uint8_t *dhcp, const uint8_t *srcMac) {
 	}
 }
 
-inline void processLoopPassive(const uint8_t *buf, int len, const uint8_t *srcMac) {
-	if (!extrasConnIp[0] || !buf || !srcMac || len < 40) return;
-
-	static unsigned long lastArpLog = 0, lastDhcpLog = 0;
-	const unsigned long LOG_GAP_MS = 800;
-
-	for (int i = 0; i + 8 < len; ++i) {
-		if (buf[i] == 0xAA && buf[i + 1] == 0xAA && buf[i + 2] == 0x03 &&
-		    buf[i + 3] == 0x00 && buf[i + 4] == 0x00 && buf[i + 5] == 0x00 &&
-		    i + 8 + 28 <= len) {
-			uint16_t ethertype = (buf[i + 6] << 8) | buf[i + 7];
-			if (ethertype == 0x0806) {
-				const uint8_t *arp = buf + i + 8;
-				uint16_t opcode = (arp[6] << 8) | arp[7];
-				if (opcode == 1) {
-					unsigned long now = millis();
-					if (now - lastArpLog >= LOG_GAP_MS) {
-						lastArpLog = now;
-						log1(TFT_CYAN, "loop ARP-req %02X:%02X:%02X:%02X:%02X:%02X for %u.%u.%u.%u",
-							srcMac[0], srcMac[1], srcMac[2], srcMac[3], srcMac[4], srcMac[5],
-							arp[24], arp[25], arp[26], arp[27]);
-					}
-				}
-				break;
-			}
-			if (ethertype == 0x0800 && i + 8 + 20 <= len) {
-				const uint8_t *ip = buf + i + 8;
-				if (ip[9] == 17) {
-					uint8_t ihl = (ip[0] & 0x0F) * 4;
-					if (i + 8 + ihl + 8 <= len) {
-						const uint8_t *udp = ip + ihl;
-						uint16_t sp = (udp[0] << 8) | udp[1];
-						uint16_t dp = (udp[2] << 8) | udp[3];
-						if ((sp == 68 && dp == 67) || (sp == 67 && dp == 68)) {
-							unsigned long now = millis();
-							if (now - lastDhcpLog >= LOG_GAP_MS) {
-								lastDhcpLog = now;
-								log1(TFT_SKYBLUE, "loop DHCP %02X:%02X:%02X:%02X:%02X:%02X %u->%u",
-									srcMac[0], srcMac[1], srcMac[2], srcMac[3], srcMac[4], srcMac[5],
-									sp, dp);
-							}
-							const uint8_t *dhcp = udp + 8;
-							if (i + 8 + ihl + 8 + 240 <= len &&
-							    dhcp[236] == 0x63 && dhcp[237] == 0x82 && dhcp[238] == 0x53 && dhcp[239] == 0x63) {
-								check_device_dhcp(dhcp, srcMac);
-							}
-						}
-					}
-				}
-				break;
-			}
-		}
-
-		if (buf[i] == 0xAA && buf[i + 1] == 0xAA && buf[i + 2] == 0x03 &&
-		    buf[i + 6] == 0x86 && buf[i + 7] == 0xDD && i + 8 + 40 + 8 <= len) {
-			const uint8_t *ip6 = buf + i + 8;
-			if (ip6[6] != 58) continue;
-			const uint8_t *icmp6 = ip6 + 40;
-			if (icmp6[0] == 133) break;
-			if (icmp6[0] == 135) break;
-			if (!got_gateway && icmp6[0] == 134 && i + 8 + 40 + 16 <= len) {
-				const uint8_t *src_ip6 = ip6 + 8;
-				if (memcmp(src_ip6, self_mac_v6, 16) != 0) {
-					uint16_t lifetime = (icmp6[6] << 8) | icmp6[7];
-					if (lifetime != 0) {
-						got_gateway = true;
-						memcpy(gateway_ipv6, src_ip6, 16);
-						memcpy(gateway_mac, srcMac, 6);
-						gateway_lifetime = lifetime;
-						log1(TFT_GREEN, "loop RA gateway %02X:%02X:%02X:%02X:%02X:%02X life %u",
-							srcMac[0], srcMac[1], srcMac[2], srcMac[3], srcMac[4], srcMac[5],
-							lifetime);
-					}
-				}
-				break;
-			}
-		}
-	}
-}
-
 void procExtPacket(wifi_promiscuous_pkt_t *pkt, int pktlen) {
 	procExtPacket2(pkt, pktlen);
 	uint8_t *p = pkt->payload;
@@ -166,19 +86,31 @@ void procExtPacket(wifi_promiscuous_pkt_t *pkt, int pktlen) {
 
 	uint16_t fc = p[0] | (p[1] << 8);
 	if (((fc >> 2) & 3) != 2) return;
-	if (fc & 0x0040) return;
+	// NOTE: the FC "Protected Frame" bit (0x4000) reflects the original
+	// over-the-air encryption state, NOT whether pkt->payload is still
+	// encrypted. For frames to/from the AP we're STA-associated with, the
+	// radio hardware decrypts them before delivering to the promiscuous
+	// callback, even though this bit stays set. So we do NOT gate on it here
+	// -- doing so discards legitimate already-decrypted frames (confirmed:
+	// this was wrongly added and broke capture on the connected AP).
+	if (fc & 0x0040) return; // Null/QoS-Null: no payload to parse
 
 	bool to_ds = fc & 0x0100;
 	bool from_ds = fc & 0x0200;
 	bool qos = fc & 0x0080;
 
-	int hdr_len = 24;
-	if (to_ds && from_ds) hdr_len += 6;
+	int addr_hdr_len = 24;
+	if (to_ds && from_ds) addr_hdr_len += 6;
+
+	int hdr_len = addr_hdr_len;
+	bool amsdu = false;
 	if (qos) {
+		if (pktlen < addr_hdr_len + 2) return;
+		amsdu = p[addr_hdr_len] & 0x80; // A-MSDU Present bit, QoS Control byte 0
 		hdr_len += 2;
-		if (fc & 0x8000) hdr_len += 4;
+		if (fc & 0x8000) hdr_len += 4; // +HTC (HT Control field present)
 	}
-	if (pktlen < hdr_len + 8) return;
+	if (pktlen < hdr_len + (fc & 0x4000 ? 8 : 0) + 8) return;
 
 	uint8_t *src_mac;
 	if (!to_ds && !from_ds) src_mac = p + 10;
@@ -187,15 +119,37 @@ void procExtPacket(wifi_promiscuous_pkt_t *pkt, int pktlen) {
 	else src_mac = p + 24;
 	if (memcmp(src_mac, self_mac, 6) == 0) return;
 
-	uint8_t *snap = p + hdr_len;
+	int payload_off = hdr_len;
+
+	// When the frame was originally Protected (fc & 0x4000), the radio
+	// hardware decrypts it in place (confirmed via hex dump: AA AA 03...
+	// shows up as cleartext), but leaves the original 8-byte CCMP/TKIP
+	// header (PN/IV fields) sitting at the front of the payload instead of
+	// stripping it. Skip it so we land on the real SNAP/LLC header.
+	if (fc & 0x4000) {
+		if (pktlen < payload_off + 8) return;
+		payload_off += 8;
+	}
+
+	// An A-MSDU wraps the real payload in a subframe header: DA(6) + SA(6) +
+	// Length(2) = 14 bytes, THEN the SNAP/LLC header -- it doesn't sit
+	// directly after the MAC header like a normal (non-aggregated) frame.
+	// We only look at the first subframe; later subframes in the same
+	// A-MSDU are ignored here.
+	if (amsdu) {
+		if (pktlen < payload_off + 14 + 8) return;
+		payload_off += 14;
+	}
+
+	uint8_t *snap = p + payload_off;
 	if (snap[0] != 0xAA || snap[1] != 0xAA || snap[2] != 0x03 ||
-	    snap[3] != 0x00 || snap[4] != 0x00 || snap[5] != 0x00) return;
+	    snap[3] != 0x00 || snap[4] != 0x00 || snap[5] != 0x00) {
+		return;
+	}
 
 	uint16_t ethertype = (snap[6] << 8) | snap[7];
 	uint8_t *l3 = snap + 8;
-	int l3len = pktlen - hdr_len - 8;
-
-	Serial.printf("got packet: ethertype=0x%04X, l3len=%d\n", ethertype, l3len);
+	int l3len = pktlen - payload_off - 8;
 
 	if (ethertype == 0x0806) {
 		if (l3len < 28) return;
@@ -208,6 +162,27 @@ void procExtPacket(wifi_promiscuous_pkt_t *pkt, int pktlen) {
 
 		if (memcmp(sha, self_mac, 6) != 0) clientsUpsert(spa, sha, nullptr);
 
+		return;
+	}
+
+	if (ethertype == 0x0800) {
+		if (l3len < 20) return;
+		if ((l3[0] >> 4) != 4) return;
+		if (l3[9] != 17) return;
+
+		uint8_t ihl = (l3[0] & 0x0F) * 4;
+		if (l3len < ihl + 8) return;
+
+		uint8_t *udp = l3 + ihl;
+		uint16_t sp = (udp[0] << 8) | udp[1];
+		uint16_t dp = (udp[2] << 8) | udp[3];
+		if (!((sp == 68 && dp == 67) || (sp == 67 && dp == 68))) return;
+
+		if (l3len < ihl + 8 + 240) return;
+		uint8_t *dhcp = udp + 8;
+		if (dhcp[236] != 0x63 || dhcp[237] != 0x82 || dhcp[238] != 0x53 || dhcp[239] != 0x63) return;
+
+		check_device_dhcp(dhcp, src_mac);
 		return;
 	}
 
@@ -529,12 +504,6 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 			}
 		}
 
-		if (extrasConnIp[0] && !(pktSubtypeData & 0x40)) {
-			uint8_t srcRaw[6];
-			memcpy(srcRaw, staMac.data(), 6);
-			if (fromDS) memcpy(srcRaw, apBssid.data(), 6);
-			processLoopPassive(buf, len, srcRaw);
-		}
 	}
 	xSemaphoreGive(apsMutex);
 }
