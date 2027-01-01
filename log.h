@@ -1,11 +1,10 @@
 #pragma once
 #include "Arduino.h"
+#include "esp_heap_caps.h"
 
 
 #define LOG_RING_SIZE 30
-#define LOG_BUF_BYTES 1920   // was 30*64=1920B raw message storage; this covers
-                            // ~20-25 typical entries at once, worst case still
-                            // holds several max-length (63-char) messages.
+#define LOG_BUF_BYTES 1920
 #define LOG_MSG_MAX 63
 
 struct LogSlot { uint16_t offset; uint16_t len; uint16_t color; };
@@ -17,31 +16,36 @@ struct LogRingState {
 	int head = 0, size = 0;
 };
 
-LogRingState logRingState;
+LogRingState *logRingPtr = nullptr;
+LogRingState *log2RingPtr = nullptr;
 SemaphoreHandle_t logMutex = xSemaphoreCreateMutex();
-
-LogRingState log2RingState;
 SemaphoreHandle_t log2Mutex = xSemaphoreCreateMutex();
 
-// Caller must hold the matching mutex (logMutex/log2Mutex) around a write.
+static LogRingState &logRingAlloc(LogRingState *&p) {
+	if (!p) {
+		p = (LogRingState*)heap_caps_calloc(1, sizeof(LogRingState), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+		if (!p) p = (LogRingState*)heap_caps_calloc(1, sizeof(LogRingState), MALLOC_CAP_8BIT);
+	}
+	return *p;
+}
+
+inline LogRingState &logRingMain() { return logRingAlloc(logRingPtr); }
+inline LogRingState &logRingSecond() { return logRingAlloc(log2RingPtr); }
+
 static void logRingWriteLocked(LogRingState &r, uint16_t color, const char *msg) {
-	uint16_t len = (uint16_t)strlen(msg) + 1; // include null terminator
+	uint16_t len = (uint16_t)strlen(msg) + 1;
 	if (len > LOG_BUF_BYTES) len = LOG_BUF_BYTES;
 
-	// Never split a message across the buffer's physical end -- wrap to
-	// start instead. Keeps reads simple (always a contiguous C string).
 	if (r.writePos + len > LOG_BUF_BYTES) r.writePos = 0;
 
 	uint16_t start = r.writePos;
 	uint16_t end = start + len;
 
-	// Evict through the last overlapping slot in ring order: byte offset does not
-	// always match age across a wrap.
 	int evictThrough = -1;
 	for (int i = 0; i < r.size; i++) {
 		int idx = (r.head + i) % LOG_RING_SIZE;
 		uint16_t oldStart = r.slots[idx].offset;
-		uint16_t oldEnd = r.slots[idx].offset + r.slots[idx].len + 1; // +1 for null term
+		uint16_t oldEnd = r.slots[idx].offset + r.slots[idx].len + 1;
 		bool overlap = !(oldEnd <= start || oldStart >= end);
 		if (overlap) evictThrough = i;
 	}
@@ -55,14 +59,13 @@ static void logRingWriteLocked(LogRingState &r, uint16_t color, const char *msg)
 
 	int slotIdx = (r.head + r.size) % LOG_RING_SIZE;
 	r.slots[slotIdx].offset = start;
-	r.slots[slotIdx].len = len - 1; // exclude null term from reported len
+	r.slots[slotIdx].len = len - 1;
 	r.slots[slotIdx].color = color;
 
 	if (r.size < LOG_RING_SIZE) r.size++;
 	else r.head = (r.head + 1) % LOG_RING_SIZE;
 }
 
-// Read accessors. Caller must hold the matching mutex for the duration of use.
 inline int logRingSize(LogRingState &r) { return r.size; }
 inline const char* logRingMessage(LogRingState &r, int i) {
 	int idx = (r.head + i) % LOG_RING_SIZE;
@@ -84,7 +87,7 @@ void log1(uint16_t color, const char *fmt, ...) {
 	if (len > 0 && msg[len - 1] == '\n') msg[len - 1] = '\0';
 
 	xSemaphoreTake(logMutex, portMAX_DELAY);
-	logRingWriteLocked(logRingState, color, msg);
+	logRingWriteLocked(logRingMain(), color, msg);
 	xSemaphoreGive(logMutex);
 }
 
@@ -99,7 +102,7 @@ void log2(uint16_t color, const char *fmt, ...) {
 	if (len > 0 && msg[len - 1] == '\n') msg[len - 1] = '\0';
 
 	xSemaphoreTake(log2Mutex, portMAX_DELAY);
-	logRingWriteLocked(log2RingState, color, msg);
+	logRingWriteLocked(logRingSecond(), color, msg);
 	xSemaphoreGive(log2Mutex);
 }
 

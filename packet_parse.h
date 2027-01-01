@@ -1,32 +1,5 @@
 #pragma once
 
-Encryption parseBeaconEnc(uint8_t *buf, int len) {
-	if (len < 36) return ENC_UNKNOWN;
-	uint16_t capField = buf[34] | (buf[35] << 8);
-	if (!(capField & 0x0010)) return ENC_OPEN;
-
-	bool hasWPA2 = false, hasWPA3 = false;
-	int pos = 36;
-	while (pos + 2 <= len) {
-		uint8_t id = buf[pos], l = buf[pos + 1];
-		if (pos + 2 + l > len) break;
-		if (id == 0x30 && l >= 16) {
-			uint8_t akmCount = buf[pos + 2 + 12];
-			int akmPos = pos + 2 + 14;
-			for (int i = 0; i < akmCount && akmPos + 4 <= pos + 2 + l; i++, akmPos += 4) {
-				if (buf[akmPos] == 0x00 && buf[akmPos+1] == 0x0F && buf[akmPos+2] == 0xAC) {
-					if (buf[akmPos+3] == 0x08 || buf[akmPos+3] == 0x12) hasWPA3 = true;
-					else hasWPA2 = true;
-				}
-			}
-		}
-		pos += 2 + l;
-	}
-	if (hasWPA3 && hasWPA2) return ENC_MIXED;
-	if (hasWPA3) return ENC_WPA3_ONLY;
-	return ENC_WPA2;
-}
-
 uint8_t parseChannel(uint8_t *buf, int len, uint8_t fallback) {
 	int pos = 36;
 	while (pos + 2 <= len) {
@@ -70,7 +43,6 @@ int findEapolOffset(uint8_t *buf, int len, uint8_t pktSubtype) {
 	return llcOffset + 8;
 }
 
-// BSSID2NAME()/formatMac() share one buffer, so copy each name. Costly: call only when logging.
 struct MacNamePair { char from[40], to[40]; };
 inline MacNamePair resolveMacNames(const Mac &from, const Mac &to) {
 	MacNamePair r;

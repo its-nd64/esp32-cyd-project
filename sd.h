@@ -8,15 +8,19 @@
 #include "unistd.h"
 #include "hccapx.h"
 #include "settings.h"
+#include "LittleFS.h"
 
 volatile bool haveSD = false;
+volatile bool haveFlash = false;
 unsigned long handshakesSaved = 0, pmkidsSaved = 0;
 
 struct CaptureItem { uint8_t *payload; uint32_t len; uint64_t ts_us; };
 QueueHandle_t sdCaptureQueue;
 
 #define SD_FLUSH_MS 2000
-#define SD_PROBE_MS 3000
+#define SD_PROBE_MS 5000
+
+volatile bool sdProbeSuspended = false;
 
 #define SD_WRITE_BUF_SIZE (32 * 1024)
 uint8_t *sdWriteBuf = nullptr;
@@ -24,7 +28,11 @@ uint8_t *sdWriteBuf = nullptr;
 SemaphoreHandle_t sdMutex;
 sdmmc_card_t *sdCard = nullptr;
 FILE *capFile = nullptr;
+bool capFileIsFlash = false;
 unsigned long capLastFlush = 0;
+
+#define FLASH_CAPTURE_MARGIN_BYTES (64 * 1024)
+#define FLASH_FLUSH_MS 10000
 
 void sanitizeFilenamePart(const char *in, char *out, size_t outSz) {
     if (outSz == 0) return;
@@ -98,45 +106,75 @@ bool trySdMountLocked() {
 	return trySdMountAtFreqsLocked(freqs, sizeof(freqs) / sizeof(freqs[0]));
 }
 
+bool flashHasMargin() {
+	return haveFlash && LittleFS.totalBytes() > LittleFS.usedBytes() + FLASH_CAPTURE_MARGIN_BYTES;
+}
+
+bool tryFlashMountLocked() {
+	if (flashCaptureDisabled) return false;
+	if (haveFlash) return true;
+	haveFlash = LittleFS.begin(false);
+	if (haveFlash) DBG("LittleFS mounted for capture fallback, %u/%u bytes used\n", (unsigned)LittleFS.usedBytes(), (unsigned)LittleFS.totalBytes());
+	return haveFlash;
+}
+
 bool trySdMountQuickLocked() {
 	static const int slowFreq[] = { 400 };
 	return trySdMountAtFreqsLocked(slowFreq, 1);
 }
 
+void openCaptureFileLocked();
+
 void unmountSdLocked(bool isError = true) {
 	if (!haveSD) return;
-	if (capFile) { fclose(capFile); capFile = nullptr; }
+	bool wasCapturing = capFile && !capFileIsFlash;
+	if (capFile && !capFileIsFlash) { fclose(capFile); capFile = nullptr; }
 	if (sdCard) { esp_vfs_fat_sdcard_unmount("/sd", sdCard); sdCard = nullptr; }
 	spi_bus_free(SPI2_HOST);
 	haveSD = false;
 	if (isError) logBoth(TFT_RED, "SD card error, unmounted");
 	else logBoth(TFT_ORANGE, "SD disabled, unmounted");
 	DBG("SD unmounted\n");
+	if (wasCapturing && captureEnabled && tryFlashMountLocked()) openCaptureFileLocked();
+}
+
+void unmountFlashLocked(bool isError = true) {
+	if (!haveFlash) return;
+	if (capFile && capFileIsFlash) { fclose(capFile); capFile = nullptr; }
+	LittleFS.end();
+	haveFlash = false;
+	if (isError) logBoth(TFT_RED, "Flash capture error, stopped");
+	DBG("flash capture unmounted\n");
 }
 
 bool sdWriteFailedLocked(FILE *f) {
 	if (!f || ferror(f)) {
-		DBG("SD write error, dismounting\n");
-		unmountSdLocked();
+		if (capFileIsFlash) unmountFlashLocked();
+		else { DBG("SD write error, dismounting\n"); unmountSdLocked(); }
 		return true;
 	}
 	return false;
 }
 
 void openCaptureFileLocked() {
-	ensureDir("/sd/captures");
+	if (capFile) return;
+	capFileIsFlash = !haveSD && haveFlash;
+	const char *base = capFileIsFlash ? "/littlefs" : "/sd";
+	char dir[24];
+	snprintf(dir, sizeof(dir), "%s/captures", base);
+	ensureDir(dir);
 	char path[64];
 	int n = 0;
-	do { snprintf(path, sizeof(path), "/sd/captures/capture_%d.pcap", n++); } while (access(path, F_OK) == 0);
+	do { snprintf(path, sizeof(path), "%s/captures/capture_%d.pcap", base, n++); } while (access(path, F_OK) == 0);
 	capFile = fopen(path, "wb");
 	if (!capFile) {
 		DBG("capture open failed: %s errno:%d\n", path, errno);
-		unmountSdLocked();
+		if (capFileIsFlash) unmountFlashLocked(); else unmountSdLocked();
 		return;
 	}
-	// PSRAM is fine: stdio buffer only, never a DMA source. Revert if SD writes slow down.
+	if (capFileIsFlash) logBoth(TFT_ORANGE, "No SD, capturing to flash");
 	if (!sdWriteBuf) sdWriteBuf = (uint8_t*)heap_caps_malloc(SD_WRITE_BUF_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-	if (sdWriteBuf) setvbuf(capFile, (char*)sdWriteBuf, _IOFBF, SD_WRITE_BUF_SIZE);
+	if (sdWriteBuf) setvbuf(capFile, (char*)sdWriteBuf, _IOFBF, capFileIsFlash ? 4096 : SD_WRITE_BUF_SIZE);
 	else DBG("sd write buf alloc failed, capFile using default stdio buffer\n");
 	static const uint8_t pcapHdr[24] = {
 		0xD4, 0xC3, 0xB2, 0xA1,
@@ -164,7 +202,7 @@ void closeCaptureFileLocked() {
 
 void toggleCapture() {
 	xSemaphoreTake(sdMutex, portMAX_DELAY);
-	if (captureEnabled && haveSD) { if (!capFile) openCaptureFileLocked(); }
+	if (captureEnabled && (haveSD || tryFlashMountLocked())) { if (!capFile) openCaptureFileLocked(); }
 	else if (capFile) closeCaptureFileLocked();
 	xSemaphoreGive(sdMutex);
 }
@@ -172,11 +210,16 @@ void toggleCapture() {
 void writeRawCapture(const uint8_t *payload, uint32_t len, uint64_t ts_us) {
 	if (!captureEnabled) return;
 	xSemaphoreTake(sdMutex, portMAX_DELAY);
-	if (haveSD && capFile) {
+	if (capFile && capFileIsFlash && !flashHasMargin()) {
+		logBoth(TFT_RED, "Flash capture full, stopping");
+		closeCaptureFileLocked();
+	}
+	if (capFile) {
 		writePcapPacket(capFile, payload, len, ts_us);
 		if (!sdWriteFailedLocked(capFile)) {
 			unsigned long now = millis();
-			if (now - capLastFlush >= SD_FLUSH_MS) {
+			unsigned long flushMs = capFileIsFlash ? FLASH_FLUSH_MS : SD_FLUSH_MS;
+			if (now - capLastFlush >= flushMs) {
 				fflush(capFile);
 				capLastFlush = now;
 				sdWriteFailedLocked(capFile);
@@ -187,8 +230,7 @@ void writeRawCapture(const uint8_t *payload, uint32_t len, uint64_t ts_us) {
 }
 
 void queueRawCapture(const uint8_t *payload, uint32_t len, uint64_t ts_us) {
-	// Lock-free on purpose: sdMutex is held across slow I/O.
-	if (!captureEnabled || !haveSD) return;
+	if (!captureEnabled || !(haveSD || haveFlash)) return;
 	CaptureItem *item = new(std::nothrow) CaptureItem();
 	if (!item) return;
 	item->payload = (uint8_t*)heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -206,6 +248,13 @@ void applySdDisabled() {
 	if (!sdDisabled) return;
 	xSemaphoreTake(sdMutex, portMAX_DELAY);
 	unmountSdLocked(false);
+	xSemaphoreGive(sdMutex);
+}
+
+void applyFlashCaptureDisabled() {
+	if (!flashCaptureDisabled || !haveFlash) return;
+	xSemaphoreTake(sdMutex, portMAX_DELAY);
+	unmountFlashLocked(false);
 	xSemaphoreGive(sdMutex);
 }
 
@@ -275,14 +324,17 @@ void init_sd() {
 
 	xSemaphoreTake(sdMutex, portMAX_DELAY);
 	haveSD = sdDisabled ? false : trySdMountLocked();
-	if (!haveSD) DBG("No SD Card!\n");
+	if (!haveSD) {
+		DBG("No SD Card!\n");
+		tryFlashMountLocked();
+	}
 	xSemaphoreGive(sdMutex);
 
 	sdDumpQueue = xQueueCreate(8, sizeof(HandshakeDump*));
 	sdPmkidQueue = xQueueCreate(8, sizeof(PmkidDump*));
 	sdCaptureQueue = xQueueCreate(128, sizeof(CaptureItem*));
 
-	if (haveSD && captureEnabled) {
+	if ((haveSD || haveFlash) && captureEnabled) {
 		xSemaphoreTake(sdMutex, portMAX_DELAY);
 		openCaptureFileLocked();
 		xSemaphoreGive(sdMutex);
@@ -305,12 +357,20 @@ void init_sd() {
 				DBG("sdDumpQueue dequeued, depth:%d\n", (int)uxQueueMessagesWaiting(sdDumpQueue));
 
 				xSemaphoreTake(sdMutex, portMAX_DELAY);
-				if (!haveSD) {
-					DBG("no SD, dropping handshake dump for %s\n", dump->apName);
+				if (!haveSD && !tryFlashMountLocked()) {
+					DBG("no SD or flash, dropping handshake dump for %s\n", dump->apName);
 					xSemaphoreGive(sdMutex);
 					delete dump;
 					continue;
 				}
+				bool dumpOnFlash = !haveSD;
+				if (dumpOnFlash && !flashHasMargin()) {
+					DBG("flash capture full, dropping handshake dump for %s\n", dump->apName);
+					xSemaphoreGive(sdMutex);
+					delete dump;
+					continue;
+				}
+				const char *dumpBase = dumpOnFlash ? "/littlefs" : "/sd";
 
 				char ssidSafe[33];
 				sanitizeFilenamePart(dump->apName[0] ? dump->apName : formatMac(dump->apMac), ssidSafe, sizeof(ssidSafe));
@@ -319,9 +379,11 @@ void init_sd() {
 				char staSafe[18];
 				sanitizeFilenamePart(formatMac(dump->staMac), staSafe, sizeof(staSafe));
 
-				ensureDir("/sd/captures");
-				char apDir[96];
-				snprintf(apDir, sizeof(apDir), "/sd/captures/%s_%s", ssidSafe, apMacSafe);
+				char capturesDir[24];
+				snprintf(capturesDir, sizeof(capturesDir), "%s/captures", dumpBase);
+				ensureDir(capturesDir);
+				char apDir[112];
+				snprintf(apDir, sizeof(apDir), "%s/%s_%s", capturesDir, ssidSafe, apMacSafe);
 				ensureDir(apDir);
 
 				char basePath[176];
@@ -339,7 +401,7 @@ void init_sd() {
 				FILE *f = fopen(pcapPath, "wb");
 				if (!f) {
 					DBG("pcap open failed: %s errno:%d\n", pcapPath, errno);
-					unmountSdLocked();
+					if (dumpOnFlash) unmountFlashLocked(); else unmountSdLocked();
 					xSemaphoreGive(sdMutex);
 					delete dump;
 					continue;
@@ -371,7 +433,8 @@ void init_sd() {
 
 				fflush(f);
 				fsync(fileno(f));
-				if (sdWriteFailedLocked(f)) {
+				if (!f || ferror(f)) {
+					if (dumpOnFlash) unmountFlashLocked(); else unmountSdLocked();
 					xSemaphoreGive(sdMutex);
 					delete dump;
 					continue;
@@ -385,7 +448,8 @@ void init_sd() {
 					hcLines = writeHc22000(hf, dump);
 					fflush(hf);
 					fsync(fileno(hf));
-					if (sdWriteFailedLocked(hf)) {
+					if (ferror(hf)) {
+						if (dumpOnFlash) unmountFlashLocked(); else unmountSdLocked();
 						xSemaphoreGive(sdMutex);
 						delete dump;
 						continue;
@@ -394,7 +458,7 @@ void init_sd() {
 					if (hcLines == 0) { remove(hcPath); DBG("hc22000 empty, removed: %s\n", hcPath); }
 				} else {
 					DBG("hc22000 open failed: %s errno:%d\n", hcPath, errno);
-					unmountSdLocked();
+					if (dumpOnFlash) unmountFlashLocked(); else unmountSdLocked();
 				}
 
 				xSemaphoreGive(sdMutex);
@@ -409,12 +473,20 @@ void init_sd() {
 				DBG("sdPmkidQueue dequeued, depth:%d\n", (int)uxQueueMessagesWaiting(sdPmkidQueue));
 
 				xSemaphoreTake(sdMutex, portMAX_DELAY);
-				if (!haveSD) {
-					DBG("no SD, dropping pmkid for %s\n", pdump->apName);
+				if (!haveSD && !tryFlashMountLocked()) {
+					DBG("no SD or flash, dropping pmkid for %s\n", pdump->apName);
 					xSemaphoreGive(sdMutex);
 					delete pdump;
 					continue;
 				}
+				bool pmkidOnFlash = !haveSD;
+				if (pmkidOnFlash && !flashHasMargin()) {
+					DBG("flash capture full, dropping pmkid for %s\n", pdump->apName);
+					xSemaphoreGive(sdMutex);
+					delete pdump;
+					continue;
+				}
+				const char *pmkidBase = pmkidOnFlash ? "/littlefs" : "/sd";
 
 				char ssidSafe[33];
 				sanitizeFilenamePart(pdump->apName[0] ? pdump->apName : formatMac(pdump->apMac), ssidSafe, sizeof(ssidSafe));
@@ -423,9 +495,11 @@ void init_sd() {
 				char staSafe[18];
 				sanitizeFilenamePart(formatMac(pdump->staMac), staSafe, sizeof(staSafe));
 
-				ensureDir("/sd/captures");
-				char apDir[96];
-				snprintf(apDir, sizeof(apDir), "/sd/captures/%s_%s", ssidSafe, apMacSafe);
+				char capturesDir[24];
+				snprintf(capturesDir, sizeof(capturesDir), "%s/captures", pmkidBase);
+				ensureDir(capturesDir);
+				char apDir[112];
+				snprintf(apDir, sizeof(apDir), "%s/%s_%s", capturesDir, ssidSafe, apMacSafe);
 				ensureDir(apDir);
 
 				char pmkidPath[176];
@@ -435,7 +509,7 @@ void init_sd() {
 				FILE *f = fopen(pmkidPath, "a");
 				if (!f) {
 					DBG("pmkid open failed: %s errno:%d\n", pmkidPath, errno);
-					unmountSdLocked();
+					if (pmkidOnFlash) unmountFlashLocked(); else unmountSdLocked();
 					xSemaphoreGive(sdMutex);
 					delete pdump;
 					continue;
@@ -443,7 +517,8 @@ void init_sd() {
 				writePmkidLine(f, pdump->apMac, pdump->staMac, pdump->beacon, pdump->pmkid);
 				fflush(f);
 				fsync(fileno(f));
-				if (sdWriteFailedLocked(f)) {
+				if (ferror(f)) {
+					if (pmkidOnFlash) unmountFlashLocked(); else unmountSdLocked();
 					xSemaphoreGive(sdMutex);
 					delete pdump;
 					continue;
@@ -458,12 +533,13 @@ void init_sd() {
 			}
 
 			unsigned long now = millis();
-			if (!haveSD && !sdDisabled && now - lastProbeAttempt >= SD_PROBE_MS) {
+			if (!haveSD && !sdDisabled && !sdProbeSuspended && now - lastProbeAttempt >= SD_PROBE_MS) {
 				lastProbeAttempt = now;
 				xSemaphoreTake(sdMutex, portMAX_DELAY);
 				if (!haveSD && trySdMountQuickLocked()) {
 					haveSD = true;
 					logBoth(TFT_GREEN, "SD card inserted");
+					if (capFile && capFileIsFlash) closeCaptureFileLocked();
 					if (captureEnabled) openCaptureFileLocked();
 				}
 				xSemaphoreGive(sdMutex);

@@ -526,4 +526,4 @@ void setup() {
 		log1(TFT_RED, "FAILED: cmd handler task (low RAM) - serial commands dead");
 	}
 }
-void loop() { vTaskDelete(NULL); }
+void loop() { vTaskDelete(NULL); }  

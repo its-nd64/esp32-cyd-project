@@ -10,11 +10,8 @@ inline bool specSweepAllZero() {
 	return true;
 }
 
-// specBufActive: rotation, scroll window and buffers are ready. Only this task changes it,
-// and only after an entry or exit has fully completed.
 inline void restoreNormalDisplayHardware() {
 	xSemaphoreTake(drawSemaphore, portMAX_DELAY);
-	// Set rotation before reading height(): it differs between rotations.
 	tft.setRotation(displayFlipped ? 1 : 3);
 	uint16_t fullH = tft.height();
 	tft.writecommand(0x33);
@@ -31,7 +28,6 @@ inline void restoreNormalDisplayHardware() {
 	xSemaphoreGive(drawSemaphore);
 }
 
-// Range change only: no radio, rotation or scroll changes.
 static void specReconfigureRange() {
 	xSemaphoreTake(specFrameMutex, portMAX_DELAY);
 	specRangeDirty = false;
@@ -47,12 +43,10 @@ static void specReconfigureRange() {
 
 	specGenerateHops();
 	specRawBuildTables();
-	// tft.fillRect(0, SPEC_WF_TOP, SPEC_SPRITE_W, SPEC_WF_ROWS, TFT_BLACK);
 
 	free(specBuf); specBuf = (uint8_t*)heap_caps_malloc((SPEC_SPRITE_W + 1) / 2 * SPEC_BUF_H, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 	free(specChunkBuf); specChunkBuf = (uint8_t*)heap_caps_malloc(SPEC_SPRITE_W * sizeof(uint8_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 	if (!specBuf || !specChunkBuf) {
-		// Leave buffers null: drawSpectrum() skips until a later resize succeeds.
 		DBG("spectrum range reconfigure: buffer alloc failed, view blanked\n");
 		free(specBuf); specBuf = nullptr;
 		free(specChunkBuf); specChunkBuf = nullptr;
@@ -62,7 +56,6 @@ static void specReconfigureRange() {
 	specLabelsDirty = true;
 	xSemaphoreGive(specFrameMutex);
 
-	// Re-settle the radio after a large retune.
 	ram_disable_agc();
 	specRawRadioPrep();
 }
@@ -127,7 +120,18 @@ static bool specAllocFft() {
 	specRev = (uint16_t *)heap_caps_malloc(SPEC_FFT_MAX * sizeof(uint16_t), caps);
 	specRe2 = (float *)heap_caps_malloc(SPEC_FFT_MAX * sizeof(float), caps);
 	specIm2 = (float *)heap_caps_malloc(SPEC_FFT_MAX * sizeof(float), caps);
-	return specRe && specIm && specWin && specCos && specSin && specRev && specRe2 && specIm2;
+	bool ok = specRe && specIm && specWin && specCos && specSin && specRev && specRe2 && specIm2;
+	if (!ok) {
+		free(specRe); specRe = nullptr;
+		free(specIm); specIm = nullptr;
+		free(specWin); specWin = nullptr;
+		free(specCos); specCos = nullptr;
+		free(specSin); specSin = nullptr;
+		free(specRev); specRev = nullptr;
+		free(specRe2); specRe2 = nullptr;
+		free(specIm2); specIm2 = nullptr;
+	}
+	return ok;
 }
 
 volatile bool specSleeping = false;
@@ -191,13 +195,12 @@ void init_spectrumTask() {
 					specRawBuildTables();
 					specHoldReset();
 
-					// First sweeps sometimes read all zero: retry the whole entry until one does not.
 					const int SPEC_MAX_ENTRY_RETRIES = 15;
 					bool specRadioOk = false;
 					for (int attempt = 0; attempt < SPEC_MAX_ENTRY_RETRIES; attempt++) {
 						esp_wifi_set_promiscuous(false);
 						ram_disable_agc();
-						delay(20); // let promiscuous-mode teardown and AGC disable actually settle
+						delay(20);
 						specRawRadioPrep();
 
 						if (attempt == 5) {
@@ -220,7 +223,6 @@ void init_spectrumTask() {
 						xSemaphoreGive(drawSemaphore);
 						delay(2000);
 
-						// Restore rotation before bailing, or normal mode draws in the wrong orientation.
 						restoreNormalDisplayHardware();
 
 						specRxAgcOn();
@@ -234,14 +236,11 @@ void init_spectrumTask() {
 						continue;
 					}
 
-					// Fresh session: drop old smoothing state.
 					specLineEmaInit = false;
 
-					// Always reallocate: SPEC_SPRITE_W depends on specBins. PSRAM is fine, pushImage() is not DMA.
 					free(specBuf); specBuf = (uint8_t*)heap_caps_malloc((SPEC_SPRITE_W + 1) / 2 * SPEC_BUF_H, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 					free(specChunkBuf); specChunkBuf = (uint8_t*)heap_caps_malloc(SPEC_SPRITE_W * sizeof(uint8_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 					if (!specBuf || !specChunkBuf) {
-						// Without buffers the screen would freeze with no way out, so bail to normal mode.
 						DBG("spectrum buffer alloc failed, aborting spectrum entry\n");
 						free(specBuf); specBuf = nullptr;
 						free(specChunkBuf); specChunkBuf = nullptr;

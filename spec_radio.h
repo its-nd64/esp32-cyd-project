@@ -44,7 +44,6 @@ extern "C" {
 	void ram_chip_i2c_writeReg(unsigned block, unsigned host, unsigned reg, unsigned value);
 }
 
-// 1 = print PLL values on every specTuneLo() call. Slows sweeps.
 #define SPEC_WIFI_VIA_LO 0
 #define SPEC_LO_MIN_MHZ 1804
 #define SPEC_LO_MAX_MHZ 2920
@@ -126,9 +125,9 @@ static bool specTuneLo(unsigned mhz) {
 #define SPEC_PLOT_TOP 0
 #define SPEC_PLOT_H 62
 #define SPEC_SPRITE_W SPEC_BINS
-#define SPEC_FRAME_US 50000 // 20Hz, matches typical SDR waterfall refresh
-#define SPEC_LABEL_H 9  // channel number text band, sits above the tick marks
-#define SPEC_CHTICK_H 3 // small tick line, sits between the labels and the separator
+#define SPEC_FRAME_US 50000
+#define SPEC_LABEL_H 9
+#define SPEC_CHTICK_H 3
 #define SPEC_BIG_H 9
 #define SPEC_BIG_TOP (SPEC_PLOT_TOP + SPEC_PLOT_H + 3)
 #define SPEC_LABEL_TOP (SPEC_BIG_TOP + SPEC_BIG_H)
@@ -136,12 +135,12 @@ static bool specTuneLo(unsigned mhz) {
 #define SPEC_SEP_Y (SPEC_TICK_TOP + SPEC_CHTICK_H)
 #define SPEC_BUF_H (SPEC_SEP_Y + 2)
 #define SPEC_WF_TOP (SPEC_BUF_H)
-#define SPEC_WF_ROWS (320 - SPEC_WF_TOP - 1)   // -1 reserves a 1-row black strip as BFA in VSCRDEF
+#define SPEC_WF_ROWS (320 - SPEC_WF_TOP - 1)
 #define SPEC_SPAN_MIN_MHZ 10
 #define SPEC_SPAN_MAX_MHZ 140
 #define SPEC_BINS_MAX 240
 
-uint16_t specStartMhz = 2402;              // adjusted by swipe on the spectrum screen
+uint16_t specStartMhz = 2402;
 uint16_t specSpanMhz = 80;
 int specBins = SPEC_BINS_MAX;
 #define SPEC_BINS specBins
@@ -149,7 +148,6 @@ int specBins = SPEC_BINS_MAX;
 static const uint16_t specLteMarks10[] = {18050, 18425, 18800, 21100, 21400, 21700, 25000, 25500};
 #define SPEC_LTE_MARK_COUNT (sizeof(specLteMarks10) / sizeof(specLteMarks10[0]))
 
-// Set by touch.h on a range change; the sweep task reconfigures without a full re-entry.
 volatile bool specRangeDirty = false;
 
 static uint8_t *specBuf = nullptr;
@@ -175,7 +173,7 @@ inline void specSetupScrollArea() {
 	specScrollInit = true;
 }
 
-#define SPEC_SCROLL_REVERSE 0   // flips waterfall scroll direction, in case MADCTL inverts row addressing
+#define SPEC_SCROLL_REVERSE 0
 
 inline int specScrollOneRow() {
 	if (!specScrollInit) specSetupScrollArea();

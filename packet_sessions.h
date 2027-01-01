@@ -74,6 +74,11 @@ bool advanceSession(HandshakeSession &session, SessionEvent ev, uint8_t *rawFram
 	return true;
 }
 
+inline void resolveStaApLabel(const Mac &staMac, const AP_Info &ap, char *staOut, size_t staOutLen, char *apOut, size_t apOutLen) {
+	snprintf(staOut, staOutLen, "%s", formatMac(staMac));
+	snprintf(apOut, apOutLen, "%s", ap.ssid[0] ? ap.ssid : formatMac(ap.bssid));
+}
+
 void trackEapolMessage(AP_Info &ap, STA_Info &sta, uint8_t *rawFrame, int rawLen, uint8_t *eapol, int eapolLen) {
 	EapolKeyInfo info = parseEapolKeyInfo(eapol, eapolLen);
 	if (!info.valid) return;
@@ -99,7 +104,9 @@ void trackEapolMessage(AP_Info &ap, STA_Info &sta, uint8_t *rawFrame, int rawLen
 		if (ev == EV_M1) session.replayCounter = info.replayCounter;
 
 		if (session.state == ST_DONE) {
-			logBoth(TFT_WHITE, "Handshake captured (SAE): %s -> %s", formatMac(sta.mac), ap.ssid[0] ? ap.ssid : formatMac(ap.bssid));
+			char staBuf[40], apBuf[40];
+			resolveStaApLabel(sta.mac, ap, staBuf, sizeof(staBuf), apBuf, sizeof(apBuf));
+			logBoth(TFT_WHITE, "Handshake captured (SAE): %s -> %s", staBuf, apBuf);
 			queueSessionForSave(ap.ssid[0] ? ap.ssid : formatMac(ap.bssid), ap.bssid, sta.mac, ap.beaconRaw, ap.beacon_ts_us, session);
 			sta.sessions.erase(saeIt);
 		}
@@ -128,13 +135,12 @@ void trackEapolMessage(AP_Info &ap, STA_Info &sta, uint8_t *rawFrame, int rawLen
 		return;
 	}
 
-	// replayCounter == 0 would underflow to SAE_SESSION_KEY.
 	if (!strcmp(name, "M3") && info.replayCounter == 0) {
 		logBoth(TFT_ORANGE, "M3 with replay counter 0 from AP:%s", ap.ssid[0] ? ap.ssid : formatMac(ap.bssid));
 		return;
 	}
 	uint64_t m1Replay = (!strcmp(name, "M2")) ? info.replayCounter : info.replayCounter - 1;
-	if (m1Replay == SAE_SESSION_KEY) return; // never let a WPA2 lookup alias the reserved SAE slot
+	if (m1Replay == SAE_SESSION_KEY) return;
 	auto it = sta.sessions.find(m1Replay);
 	if (it == sta.sessions.end()) {
 		if (!strcmp(name, "M3")) {
@@ -149,11 +155,14 @@ void trackEapolMessage(AP_Info &ap, STA_Info &sta, uint8_t *rawFrame, int rawLen
 		return;
 	}
 
-	SessionEvent ev = !strcmp(name, "M2") ? EV_M2 : !strcmp(name, "M3") ? EV_M3 : (SessionEvent)-1;
-	if ((int)ev == -1 || !advanceSession(session, ev, rawFrame, rawLen, now)) return;
+	if (strcmp(name, "M2") && strcmp(name, "M3")) return;
+	SessionEvent ev = !strcmp(name, "M2") ? EV_M2 : EV_M3;
+	if (!advanceSession(session, ev, rawFrame, rawLen, now)) return;
 
 	if (session.state == ST_DONE) {
-		logBoth(TFT_WHITE, "Handshake captured: %s -> %s", formatMac(sta.mac), ap.ssid[0] ? ap.ssid : formatMac(ap.bssid));
+		char staBuf[40], apBuf[40];
+		resolveStaApLabel(sta.mac, ap, staBuf, sizeof(staBuf), apBuf, sizeof(apBuf));
+		logBoth(TFT_WHITE, "Handshake captured: %s -> %s", staBuf, apBuf);
 		queueSessionForSave(ap.ssid[0] ? ap.ssid : formatMac(ap.bssid), ap.bssid, sta.mac, ap.beaconRaw, ap.beacon_ts_us, session);
 		bool full = !session.M1.empty() && !session.M2.empty() && !session.M3.empty();
 		sta.sessions.erase(it);
@@ -182,45 +191,6 @@ void startAuthSession(AP_Info &ap, STA_Info &sta, uint8_t *rawFrame, int rawLen,
 bool trackPendingEvent(STA_Info &sta, SessionEvent ev, uint8_t *rawFrame, int rawLen) {
 	if (!sta.pendingValid) return false;
 	return advanceSession(*sta.pending, ev, rawFrame, rawLen, millis());
-}
-
-void trackSaeMessage(AP_Info &ap, STA_Info &sta, uint8_t *rawFrame, int rawLen, bool fromAP) {
-	if (rawLen < 28) return;
-	uint16_t authAlg = rawFrame[24] | (rawFrame[25] << 8);
-	uint16_t authSeq = rawFrame[26] | (rawFrame[27] << 8);
-	if (authAlg != 3) return;
-	unsigned long now = millis();
-
-	if (authSeq == 1 && !fromAP) {
-		auto existing = sta.sessions.find(SAE_SESSION_KEY);
-		if (existing != sta.sessions.end() && existing->second.sae) {
-			existing->second.A1.assign(rawFrame, rawFrame + rawLen);
-			existing->second.t_A1 = micros();
-			existing->second.lastMsgTime = now;
-			return;
-		}
-		if (!sta.pendingValid || !sta.pending->sae) return;
-		sta.pending->state = ST_M1;
-		sta.pending->A1.assign(rawFrame, rawFrame + rawLen);
-		sta.pending->t_A1 = micros();
-		sta.pending->lastMsgTime = now;
-		capStaSessions(sta);
-		sta.sessions[SAE_SESSION_KEY] = std::move(*sta.pending);
-		sta.pendingValid = false;
-		sta.pending.reset();
-		return;
-	}
-
-	auto it = sta.sessions.find(SAE_SESSION_KEY);
-	if (it == sta.sessions.end() || !it->second.sae) return;
-	HandshakeSession &session = it->second;
-
-	SessionEvent ev;
-	if (authSeq == 1 && fromAP) ev = EV_M2;
-	else if (authSeq == 2 && !fromAP) ev = EV_M3;
-	else if (authSeq == 2 && fromAP) ev = EV_M4;
-	else return;
-	if (!advanceSession(session, ev, rawFrame, rawLen, now)) return;
 }
 
 STA_Info* findOrCreateSTA(AP_Info &ap, const Mac &mac, const char *viaSuffix = "") {

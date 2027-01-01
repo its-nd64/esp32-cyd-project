@@ -1,6 +1,5 @@
 #pragma once
 
-// Static data and IRAM must not overlap the dump window; there is no linker assert.
 extern "C" int _bss_end, _data_end, _iram_end;
 static bool specRawMemoryOk() {
 	return (uintptr_t)&_bss_end <= 0x3ffe8000u && (uintptr_t)&_data_end <= 0x3ffe8000u &&
@@ -26,7 +25,6 @@ static void specRxAgcOn() {
 	ram_enable_agc();
 }
 
-// RX path and RX clock on, TX off, fixed gain.
 static void specRawRadioPrep() {
 	specTunedMhz = -1;
 	rom_pbus_workmode();
@@ -36,7 +34,7 @@ static void specRawRadioPrep() {
 #if SPEC_HW_AGC
 	ram_enable_agc();
 #else
-	ram_disable_agc(); // pbus work-mode setup releases a forced gain, so (re)apply the fixed gain after it
+	ram_disable_agc();
 #endif
 	if (SPEC_RX_GAIN >= 0) {
 		specRxGainForce(1, SPEC_RX_GAIN);
@@ -373,6 +371,7 @@ static void specRunFloorCal() {
 	specFloorRef = top[2];
 	specFloorFs = specFsMhz;
 	specFloorDone = specFloorRef > 0.0f;
+	specBuildColGain();
 	if (specFloorDone) specFloorSave();
 	for (int p = 0; p < SPEC_FLOOR_POINTS; p++)
 		Serial.printf("floor %d MHz: %.4f\n", SPEC_LO_MIN_MHZ + p * SPEC_FLOOR_STEP_MHZ, specFloor[p]);
@@ -700,7 +699,6 @@ void spectrumSweepOnce() {
 			done[h] = !specHopBlank(h, out);
 		}
 		if (!done[h]) {
-			// failed capture reads as zeros, which the entry sequence treats as "radio not up" and retries
 			for (int i = 0; i < SPEC_BINS; i++)
 				if (specOwner[i] == h) out[i] = specBufActive ? spectrumPowerBuf[specActiveBuf][i] : 0;
 		}

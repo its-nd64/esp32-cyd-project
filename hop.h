@@ -5,6 +5,7 @@
 #include "algorithm"
 #include "display.h"
 #include "settings.h"
+#include "wpa3.h"
 
 #define PROBE_INTERVAL_MS 1000
 #define PROBE_COOLDOWN_MS 5000
@@ -13,6 +14,14 @@
 #define QUICK_HOP_DWELL_MS 120
 #define HOT_AP_COOLDOWN_MS 20000
 #define SESSION_STALE_MS 30000UL
+
+#define AP_LIST_SWEEP_DWELL_MS 350
+volatile bool extrasApSweepPending = false;
+
+void extrasApScanReset() {
+	extrasApScanComplete = channels.empty();
+	extrasApSweepPending = !channels.empty();
+}
 
 void tuneChannel(uint8_t ch) {
 	wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
@@ -37,16 +46,6 @@ float rssiScore(int rssi) {
 }
 
 float cap(float v, float c) { return min(100.0f, v / c * 100.0f); }
-
-float encScore(Encryption e) {
-	switch (e) {
-		case ENC_OPEN: return 0.0f;
-		case ENC_WPA2: return 60.0f;
-		case ENC_MIXED: return 40.0f;
-		case ENC_WPA3_ONLY: return 0.0f;
-		default: return 0.0f;
-	}
-}
 
 #define SCORE_EMA_ALPHA 0.33f
 
@@ -147,7 +146,6 @@ void updateScores() {
 			for (auto &sta : ap.STAs) { sum += sta.score; count++; }
 		}
 
-		// Prune a STA that has been quiet for 5 straight hop-cycle visits to this channel.
 		ap.STAs.erase(std::remove_if(ap.STAs.begin(), ap.STAs.end(), [](const STA_Info &s){ return s.staleVisits >= 5; }), ap.STAs.end());
 	}
 	channelGrade = count ? sum / count : 0;
@@ -155,7 +153,6 @@ void updateScores() {
 	if (!hopPaused) channelBoredom[channelIndex]++;
 	if (channelBoredom[channelIndex] > 60) channelBoredom[channelIndex] = 60;
 
-	// packetCount/rssiTmp are also written before apsMutex is taken: see packetCountsMux.
 	portENTER_CRITICAL(&packetCountsMux);
 	packetCounts::rssi = packetCounts::packetCount ? packetCounts::rssiTmp / (int)packetCounts::packetCount : packetCounts::rssi;
 
@@ -295,6 +292,26 @@ void doFullSweep() {
 	DBG("sweep: full sweep done in %lums\n", hopSched::lastSweepTime - sweepStart);
 }
 
+void doApListSweep() {
+	size_t origIdx = channelIndex;
+	bool completed = true;
+	for (size_t i = 0; i < channels.size(); i++) {
+		if (hopPaused) { completed = false; break; }
+		channelIndex = i;
+		tuneChannel(channels[i]);
+		quickPeekCounter = 0;
+		delay(QUICK_HOP_DWELL_MS);
+		if (quickPeekCounter) delay(AP_LIST_SWEEP_DWELL_MS - QUICK_HOP_DWELL_MS);
+	}
+	channelIndex = origIdx;
+	tuneChannel(channels[channelIndex]);
+	if (completed) extrasApScanComplete = true;
+	xSemaphoreTake(apsMutex, portMAX_DELAY);
+	size_t apCount = APs.size();
+	xSemaphoreGive(apsMutex);
+	DBG("apsweep: completed=%d APs=%u heap=%u largest=%u\n", (int)completed, (unsigned)apCount, (unsigned)ESP.getFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+}
+
 void init_hop() {
 	if (xTaskCreatePinnedToCore([](void *_) {
 		doFullSweep();
@@ -302,6 +319,14 @@ void init_hop() {
 		DBG("hop: initial sweep complete, scheduler starting on ch%d\n", channels[channelIndex]);
 		while (1) {
 			if (hopPaused) { hopSched::belowBestSince = 0; delay(100); continue; }
+
+			if (extrasApSweepPending) {
+				extrasApSweepPending = false;
+				doApListSweep();
+				hopSched::channelEnteredAt = millis();
+				hopSched::finalProbeAt = 0;
+				continue;
+			}
 
 			int handshakeChIdx = checkHandshakeTimeoutsAndFindIncomplete();
 			if (handshakeChIdx != -1) {
@@ -484,7 +509,7 @@ void init_hop() {
 
 			delay(100);
 		}
-	}, "hop", 4500, NULL, 2, NULL, 1) != pdPASS) DBG("failed to create hop task\n");
+	}, "hop", 3000, NULL, 2, NULL, 1) != pdPASS) DBG("failed to create hop task\n");
 
 	if (xTaskCreatePinnedToCore([](void *_) {
 		while (1) {
@@ -506,7 +531,6 @@ void init_hop() {
 					float apScore = 0;
 					int staCount = 0;
 					bool sentAny = false;
-					// Re-resolve ap under apsMutex each iteration: updateScores() can erase or move APs.
 					for (int i = 0; i < PROBE_BURST_COUNT; i++) {
 						xSemaphoreTake(apsMutex, portMAX_DELAY);
 						AP_Info *ap = findAP(bssid);
@@ -545,7 +569,6 @@ void init_hop() {
 						for (auto &bssid : allActive) {
 							if (hopPaused) break;
 							bool sentAny = false;
-							// Re-resolve ap under apsMutex each iteration, as above.
 							for (int i = 0; i < PROBE_BURST_COUNT; i++) {
 								xSemaphoreTake(apsMutex, portMAX_DELAY);
 								AP_Info *ap = findAP(bssid);
@@ -582,5 +605,5 @@ void init_hop() {
 			}
 			delay(PROBE_INTERVAL_MS);
 		}
-	}, "probe", 3500, NULL, 2, NULL, 0) != pdPASS) DBG("failed to create probe task\n");
+	}, "probe", 1800, NULL, 2, NULL, 0) != pdPASS) DBG("failed to create probe task\n");
 }

@@ -84,6 +84,10 @@ static float specBest2[SPEC_BINS_MAX];
 static float *specRe2 = nullptr;
 static float *specIm2 = nullptr;
 static float specNoiseRef = 0.0f;
+static int16_t specHopColFirst[SPEC_HOP_MAX];
+static int16_t specHopColEnd[SPEC_HOP_MAX];
+static float specColGain[SPEC_BINS_MAX];
+static void specBuildColGain();
 
 static void specRawBuildTables() {
 	const float twoPi = 6.28318530717958647692f;
@@ -112,6 +116,7 @@ static void specRawBuildTables() {
 		specRev[j] = r;
 	}
 	const float colMhz = (float)specSpanMhz / SPEC_BINS;
+	for (int h = 0; h < SPEC_HOP_MAX; h++) specHopColFirst[h] = specHopColEnd[h] = 0;
 	for (int i = 0; i < SPEC_BINS; i++) {
 		float f = specStartMhz + (i + 0.5f) * colMhz;
 		int best = 0;
@@ -124,6 +129,8 @@ static void specRawBuildTables() {
 			}
 		}
 		specOwner[i] = (uint8_t)best;
+		if (specHopColEnd[best] == 0) specHopColFirst[best] = (int16_t)i;
+		specHopColEnd[best] = (int16_t)(i + 1);
 		float rel = f - specHopMhz[best];
 		int k0 = (int)ceilf((rel - colMhz * 0.5f) * specBinsPerMhz);
 		int k1 = (int)ceilf((rel + colMhz * 0.5f) * specBinsPerMhz);
@@ -136,6 +143,7 @@ static void specRawBuildTables() {
 		specColLo[i] = (int16_t)k0;
 		specColHi[i] = (int16_t)k1;
 	}
+	specBuildColGain();
 }
 
 #pragma GCC push_options
@@ -210,6 +218,7 @@ void specFloorCalClear() {
 	specFloorCalRequested = false;
 	specFloorCalAbort = true;
 	specFloorDone = false;
+	specBuildColGain();
 	nvs_handle_t h;
 	if (nvs_open("floorcal", NVS_READWRITE, &h) == ESP_OK) {
 		nvs_erase_all(h);
@@ -233,6 +242,11 @@ static float specFloorGain(int hop, float mhz) {
 	float level = specFloor[i] + (specFloor[i + 1] - specFloor[i]) * (pos - i);
 	if (level <= 0.0f) return 1.0f;
 	return constrain(sqrtf(specFloorRef / (level * shape)), 0.8f, 3.0f);
+}
+
+static void specBuildColGain() {
+	for (int i = 0; i < SPEC_BINS; i++)
+		specColGain[i] = specFloorGain(specOwner[i], specStartMhz + (i + 0.5f) * specSpanMhz / SPEC_BINS);
 }
 
 struct SpecJob {
@@ -274,6 +288,7 @@ static void specSegments(const SpecJob &job, float *fr, float *fi, float *best) 
 	const bool spur = rel != 0 && abs(rel) <= SPEC_SPUR_REACH_MHZ && abs(rel) <= specFsMhz / 2;
 	const int spurBin = (int)lroundf(rel * specBinsPerMhz);
 	for (int i = 0; i < SPEC_BINS; i++) best[i] = 0.0f;
+	const int colFirst = specHopColFirst[hop], colEnd = specHopColEnd[hop];
 	for (int s; (s = __atomic_fetch_add(&specJobNext, 1, __ATOMIC_RELAXED)) < job.count;) {
 		const uint32_t *p = w + (job.staged ? s : specBlocks[s]) * specFftN;
 		for (int j = 0; j < specFftN; j++) {
@@ -286,8 +301,7 @@ static void specSegments(const SpecJob &job, float *fr, float *fi, float *best) 
 		specRawFft(fr, fi);
 		specBorrowBins(fr, fi, 0);
 		if (spur) specBorrowBins(fr, fi, spurBin);
-		for (int i = 0; i < SPEC_BINS; i++) {
-			if (specOwner[i] != hop) continue;
+		for (int i = colFirst; i < colEnd; i++) {
 			float sum = 0.0f;
 			for (int k = specColLo[i]; k < specColHi[i]; k++) {
 				int b = k & (specFftN - 1);
@@ -431,8 +445,7 @@ static float specHopQuartile(int hop) {
 	if (!v) v = (float *)heap_caps_malloc(SPEC_BINS_MAX * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 	if (!v) return 0.0f;
 	int n = 0;
-	for (int i = 0; i < SPEC_BINS; i++) {
-		if (specOwner[i] != hop) continue;
+	for (int i = specHopColFirst[hop]; i < specHopColEnd[hop]; i++) {
 		float x = sqrtf(specBest[i]) * SPEC_RAW_SCALE;
 		int j = n++;
 		for (; j > 0 && v[j - 1] > x; j--) v[j] = v[j - 1];
@@ -459,14 +472,13 @@ static void specProcessFinish(int32_t *out) {
 		else specNoiseRef *= 1.002f;
 	}
 	const float noise = specNoiseRef > 0.0f ? min(quart, specNoiseRef) : 0.0f;
-	for (int i = 0; i < SPEC_BINS; i++) {
-		if (specOwner[i] != hop) continue;
+	for (int i = specHopColFirst[hop]; i < specHopColEnd[hop]; i++) {
 		float v = sqrtf(specBest[i]) * SPEC_RAW_SCALE * gainComp;
 		if (gainComp > 1.0f && noise > 0.0f) {
 			const float low = min(v, noise);
 			v = sqrtf(max(v * v - (gainComp * gainComp - 1.0f) * noise * noise, low * low));
 		}
-		v *= specFloorGain(hop, specStartMhz + (i + 0.5f) * specSpanMhz / SPEC_BINS);
+		v *= specColGain[i];
 		out[i] = v > 1023.0f ? 1023 : (int32_t)(v + 0.5f);
 	}
 	specProfMark(PF_OUT, mark);

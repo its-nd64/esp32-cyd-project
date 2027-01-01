@@ -7,7 +7,6 @@
 #define WHITELIST_MAX 32
 Mac whitelist[WHITELIST_MAX];
 uint8_t whitelistCount = 0;
-// Mutex is created here because packets can call isWhitelisted() before init_whitelist().
 SemaphoreHandle_t whitelistMutex = xSemaphoreCreateMutex();
 
 void saveWhitelist() {
@@ -23,7 +22,6 @@ void loadWhitelist() {
 	File f = LittleFS.open("/whitelist.bin", "r");
 	if (!f) return;
 	uint8_t count = 0;
-	// Treat a short read as no whitelist loaded.
 	if (f.read(&count, 1) != 1) { f.close(); return; }
 	if (count > WHITELIST_MAX) count = WHITELIST_MAX;
 	size_t expected = count * sizeof(Mac);
@@ -79,8 +77,6 @@ void whitelistRemoveByMac(const Mac &mac) {
 	int foundIdx = -1;
 	for (uint8_t i = 0; i < whitelistCount; i++) if (whitelist[i] == mac) { foundIdx = i; break; }
 	xSemaphoreGive(whitelistMutex);
-	// released before calling whitelistRemoveByIndex(), which takes the same mutex itself --
-	// nesting the take here would deadlock
 	if (foundIdx >= 0) whitelistRemoveByIndex(foundIdx);
 }
 

@@ -27,7 +27,7 @@ inline void ssidToHex(const PsramBytes &beacon, char *out) {
 }
 
 inline int hc_findEapolOffset(const uint8_t *buf, int len) {
-	if (len < 1) return -1; // buf[0] below would be a heap over-read on an empty vector's data()
+	if (len < 1) return -1;
 	uint8_t pktSubtype = buf[0] & 0xF0;
 	int llcOffset = (pktSubtype & 0x80) ? 26 : 24;
 	if (len < llcOffset + 8) return -1;

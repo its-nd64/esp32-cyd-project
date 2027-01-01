@@ -68,7 +68,6 @@ size_t buildSyntheticPacket(PacketSlot *slot, SyntheticWorkloadRequest *request,
 		}
 	}
 
-	// Hard cap to the slot payload size.
 	constexpr size_t SYNTHETIC_MAX_PAYLOAD = PACKET_SLOT_SIZE - sizeof(wifi_pkt_rx_ctrl_t);
 	if (sigLen > SYNTHETIC_MAX_PAYLOAD) sigLen = SYNTHETIC_MAX_PAYLOAD;
 
@@ -76,7 +75,6 @@ size_t buildSyntheticPacket(PacketSlot *slot, SyntheticWorkloadRequest *request,
 	pkt->rx_ctrl.sig_len = sigLen;
 	pkt->rx_ctrl.rssi = -40;
 	if (profile == SYN_FUZZ) {
-		// Reuse a random strip with a new offset and XOR mask per frame.
 		uint32_t randomValue = seed;
 		randomValue ^= randomValue << 13; randomValue ^= randomValue >> 17; randomValue ^= randomValue << 5;
 		size_t sourceIndex = randomValue % (SYNTHETIC_RANDOM_STRIP_SIZE - sigLen + 1);

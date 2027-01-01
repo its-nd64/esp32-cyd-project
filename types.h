@@ -12,7 +12,6 @@
 using namespace std;
 using Mac = array<uint8_t, 6>;
 
-// Custom colors with no TFT_eSPI equivalent.
 constexpr uint16_t COLOR_OLIVE     = 0x87E0;
 constexpr uint16_t COLOR_BLUEGREY  = 0xCF7B;
 constexpr uint16_t COLOR_LABEL_BE  = 0xA7FF;
@@ -22,10 +21,8 @@ bool debugMode = true;
 bool debugToLog2 = false;
 
 
-// Last user input, drives the sleep cycle.
 unsigned long lastActivityTime = 0;
 
-// Session-only, not persisted.
 bool sleepDisabledThisSession = false;
 #define DBG(fmt, ...) do { if (debugMode) { printf(fmt, ##__VA_ARGS__); if (debugToLog2) log2(TFT_DARKGREY, fmt, ##__VA_ARGS__); } } while (0)
 
@@ -209,8 +206,7 @@ struct AP_Info {
 	unsigned long lastHotVisit = 0;
 	int fakeHotCount = 0;
 	uint8_t ht40Direction = 0;
-	PsramBytes beaconRaw; // raw beacon/probe-resp frame kept in RAM for pcap/hc22000
-	                      // dumps; flash-backed beacon store removed (cost 35-42% CPU)
+	PsramBytes beaconRaw;
 	uint64_t beacon_ts_us = 0;
 	vector<STA_Info> STAs;
 	unique_ptr<extras> extrasPtr;
@@ -230,7 +226,6 @@ namespace packetCounts {
 	unsigned long dispPacketCount, dispBeaconCount, dispDeauthCount, dispProbeCount, dispDataCount, dispEapolCount, dispbaCount;
 	int dispRssi;
 }
-// Guards packetCounts, separate from apsMutex to keep the packet path cheap.
 portMUX_TYPE packetCountsMux = portMUX_INITIALIZER_UNLOCKED;
 
 volatile uint32_t quickPeekCounter = 0;
@@ -240,7 +235,6 @@ SemaphoreHandle_t apsMutex;
 float channelGrade = 0;
 bool hopPaused = false;
 
-// Cooperative pause, not vTaskSuspend(): never freeze a task holding a mutex.
 volatile bool specPauseTasks = false;
 
 inline bool isBroadcast(const Mac mac) {
@@ -294,7 +288,6 @@ void init_oui() {
 	size_t bytesRead = f.read((uint8_t*)ouiTable, size);
 	f.close();
 	if (bytesRead != size) {
-		// A short read leaves garbage in ouiTable: treat it as failed.
 		printf("init_oui: short read (%u/%u bytes), vendor lookup disabled\n", (unsigned)bytesRead, (unsigned)size);
 		free(ouiTable);
 		ouiTable = nullptr;
@@ -404,11 +397,10 @@ const char* lookupVendor(const Mac &mac) {
 	if (mac[0] & 0x02) return nullptr;
 
 	uint32_t target = ((uint32_t)mac[0] << 16) | ((uint32_t)mac[1] << 8) | mac[2];
-	// +1: a 13-char vendor name has no terminator.
 	static thread_local char out[14];
 
 	if (!ouiLookupInRam(target, out)) return nullptr;
-	out[13] = 0; // force-terminate regardless of what oui.bin actually contains
+	out[13] = 0;
 	return out;
 }
 
@@ -444,6 +436,7 @@ const char* BSSID2NAME(const Mac& mac) {
 }
 
 
+#ifndef FUZZ_HOST_BUILD
 typedef struct {
     char name[configMAX_TASK_NAME_LEN];
     float cpuPercentTotal;
@@ -540,3 +533,4 @@ extern "C" void __wrap_esp_panic_handler(panic_info_t *info) {
 
 	__real_esp_panic_handler(info);
 }
+#endif

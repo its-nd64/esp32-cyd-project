@@ -6,29 +6,17 @@ inline uint8_t specLerp8(int x, int x0, int y0, int x1, int y1) {
     return (uint8_t)(y0 + (int32_t)(y1 - y0) * (x - x0) / (x1 - x0));
 }
 
-// Gradient stops (index -> RGB888).
 struct SpecColorStop { uint8_t idx, r, g, b; };
-// Waterfall palette, pick one with SPEC_PALETTE:
-// 0 = original: navy, deep blue, teal, yellow, orange, white
-// 1 = SDR++ classic: dark navy, blue, white, yellow, orange, red
-// 2 = turbo: rainbow, most contrast between levels
-// 3 = inferno: black, purple, red, orange, pale yellow
-// 4 = viridis: purple, blue, green, yellow, soft on the eyes
-// 5 = ocean: black, deep blue, cyan, white
-// 6 = grayscale: black to white
-#define SPEC_PALETTE 0
+#define SPEC_PALETTE 7
 
 #if SPEC_PALETTE == 0
 static const SpecColorStop SPEC_WATERFALL_STOPS[] = {
-	{0,     0,   0,  32}, // near-black / faint navy (SDR++ classic low end)
-	{40,    0,   0,  48},
-	{70,    0,   0,  80},
-	{105,   0,   0, 145},
-	{140,  30, 144, 255}, // dodger-blue-ish
-	{170, 255, 255, 255}, // white
-	{195, 255, 255,   0}, // yellow (original top starts)
-	{215, 255,  90,   0}, // brief orange-red
-	{255, 255, 255, 255}, // white, full-scale signal
+	{0,     0,   0,  20},
+	{60,    0,  60, 140},
+	{120,   0, 170, 120},
+	{170, 230, 200,   0},
+	{215, 255,  90,   0},
+	{255, 255, 255, 255},
 };
 #elif SPEC_PALETTE == 1
 static const SpecColorStop SPEC_WATERFALL_STOPS[] = {
@@ -100,6 +88,18 @@ static const SpecColorStop SPEC_WATERFALL_STOPS[] = {
 	{0, 0, 0, 0},
 	{255, 255, 255, 255},
 };
+#elif SPEC_PALETTE == 7
+static const SpecColorStop SPEC_WATERFALL_STOPS[] = {
+	{0,     0,   0,  32},
+	{40,    0,   0,  48},
+	{70,    0,   0,  80},
+	{105,   0,   0, 145},
+	{140,  30, 144, 255},
+	{170, 255, 255, 255},
+	{195, 255, 255,   0},
+	{215, 255,  90,   0},
+	{255, 255, 255, 255},
+};
 #else
 #error "unknown SPEC_PALETTE"
 #endif
@@ -123,13 +123,13 @@ void initSpecWaterfallPalette() {
 
 #define SPEC_SCALE_FLOOR 0.0f
 #define SPEC_SCALE_CEIL 483.0f
-#define SPEC_LOG_OFFSET 10.0f   // line trace only
-#define SPEC_COLOR_LOG_OFFSET 30.0f   // waterfall only: larger offset keeps the noise floor dark
-#define SPEC_SCALE_TOP_START 0.6f  // fraction (post floor-stretch) above which the extra top-stretch applies
-#define SPEC_SCALE_TOP_GAMMA 1.8f  // >1 spreads [TOP_START,1] apart
-#define SPEC_SCALE_FLOOR_END 0.30f   // below this fraction the floor stretch applies
-#define SPEC_SCALE_FLOOR_GAMMA 0.5f   // <1 spreads noise-floor jitter apart
-#define SPEC_SQUELCH 0   // subtracted before scaling to suppress near-zero jitter
+#define SPEC_LOG_OFFSET 10.0f
+#define SPEC_COLOR_LOG_OFFSET 30.0f
+#define SPEC_SCALE_TOP_START 0.6f
+#define SPEC_SCALE_TOP_GAMMA 1.8f
+#define SPEC_SCALE_FLOOR_END 0.30f
+#define SPEC_SCALE_FLOOR_GAMMA 0.5f
+#define SPEC_SQUELCH 0
 static uint8_t specScaleCalc(int32_t raw) {
     float v = max((float)raw - SPEC_SQUELCH, SPEC_SCALE_FLOOR);
     float log_min = log(SPEC_SCALE_FLOOR + SPEC_COLOR_LOG_OFFSET);
@@ -147,11 +147,9 @@ static uint8_t specScaleCalc(int32_t raw) {
     return (uint8_t)constrain((int)(scaled * 255.0f + 0.5f), 0, 255);
 }
 
-// Line scale is separate so color tuning does not move the trace.
 #define SPEC_LINE_SCALE_CEIL 483.0f
 #define SPEC_LINE_SCALE_TOP_START 0.6f
 #define SPEC_LINE_SCALE_TOP_GAMMA 1.2f
-// Gentler floor lift than the waterfall, so the trace stays low on noise.
 #define SPEC_LINE_SCALE_GAMMA 0.75f
 #define SPEC_LINE_SCALE_FLOOR_END 0.15f
 #define SPEC_LINE_SCALE_FLOOR_GAMMA 0.2f
@@ -221,7 +219,6 @@ static uint16_t specLinePalette[] = {
 	SPEC_80MHZ_COLOR,
 };
 
-// WiFi channel n is at 2407+5n MHz. Returns -1 when off screen.
 static inline int specFreqX(int mhz10) {
 	int d = mhz10 - (int)specStartMhz * 10;
 	if (d < 0) return -1;
@@ -264,6 +261,14 @@ void specMarkerTap(int col) {
 
 static SemaphoreHandle_t specFrameMutex = nullptr;
 static volatile bool specLabelsDirty = true;
+static volatile bool specTaskView = false;
+
+int specTaskBtnX = 0, specTaskBtnY = 0, specTaskBtnW = 0, specTaskBtnH = 0;
+
+bool findSpecTaskButtonAt(int col, int row) {
+	return specTaskBtnW > 0 && col >= specTaskBtnX - 4 && col < specTaskBtnX + specTaskBtnW + 4 &&
+	       row >= specTaskBtnY - 4 && row < specTaskBtnY + specTaskBtnH + 6;
+}
 
 static void specTftLock() {
 	uint32_t lockStart = micros();
@@ -294,7 +299,7 @@ static void specPushRows(int y, int h) {
 }
 
 static void specDrawFrame() {
-	if (!specBufActive || menuIndex != 4 || !specBuf || !specChunkBuf) return;
+	if (!specBufActive || menuIndex != 4 || !specBuf || !specChunkBuf || specTaskView) return;
 	if (!specWfHold) specWfHold = (int32_t *)heap_caps_calloc(SPEC_BINS_MAX, sizeof(int32_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 	if (!specWfHold) return;
 	uint32_t drawStart = micros();
@@ -344,36 +349,40 @@ static void specDrawFrame() {
 
 	mark = specProfMark(PF_PLOT, mark);
 
-	for (int x = 0; x < SPEC_SPRITE_W; x++) {
-		uint8_t c = specBandIdx(specStartMhz + (2 * x + 1) * (int)specSpanMhz / (2 * SPEC_SPRITE_W));
-		for (int y = SPEC_SEP_Y; y < SPEC_BUF_H; y++) specPut(x, y, c);
-	}
-
 	int tickStep = specSpanMhz <= 20 ? 1 : specSpanMhz <= 40 ? 2 : specSpanMhz <= 80 ? 5 : 10;
 	int majorStep = specSpanMhz <= 10 ? 2 : specSpanMhz <= 20 ? 5 : specSpanMhz <= 80 ? 10 : 20;
-	for (int f = (specStartMhz + tickStep - 1) / tickStep * tickStep; f < specStartMhz + specSpanMhz; f += tickStep) {
-		int x = specFreqX(f * 10);
-		if (x < 0) continue;
-		int len = f % majorStep ? 1 : 2;
-		for (int y = SPEC_SEP_Y - len; y < SPEC_SEP_Y; y++) specPut(x, y, SPEC_CHTICK_IDX);
-	}
-	for (int c = 1; c <= 13; c++) {
-		int x = specChannelTickX(c);
-		if (x < 0) continue;
-		for (int y = SPEC_TICK_TOP; y < SPEC_SEP_Y; y++) specPut(x, y, SPEC_CHTICK_IDX);
-	}
-	for (int i = 0; i < (int)SPEC_LTE_MARK_COUNT; i++) {
-		int x = specLteMarkX(i);
-		if (x < 0) continue;
-		for (int y = SPEC_TICK_TOP; y < SPEC_SEP_Y; y++) specPut(x, y, SPEC_CHTICK_IDX);
-	}
-	for (int f = ((int)specStartMhz + 39) / 40 * 40; f < specStartMhz + specSpanMhz; f += 40) {
-		int x = specFreqX(f * 10);
-		if (x < 0) continue;
-		uint8_t markerColor = f % 80 == 0 ? SPEC_80MHZ_IDX : SPEC_40MHZ_IDX;
-		for (int y = SPEC_TICK_TOP; y < SPEC_SEP_Y; y++) specPut(x, y, markerColor);
-	}
+	static int lastStart = -1, lastSpan = -1, lastBins = -1;
+	const bool relabel = specLabelsDirty || lastStart != (int)specStartMhz || lastSpan != (int)specSpanMhz || lastBins != SPEC_BINS;
 
+	if (relabel) {
+		for (int x = 0; x < SPEC_SPRITE_W; x++) {
+			uint8_t c = specBandIdx(specStartMhz + (2 * x + 1) * (int)specSpanMhz / (2 * SPEC_SPRITE_W));
+			for (int y = SPEC_SEP_Y; y < SPEC_BUF_H; y++) specPut(x, y, c);
+		}
+
+		for (int f = (specStartMhz + tickStep - 1) / tickStep * tickStep; f < specStartMhz + specSpanMhz; f += tickStep) {
+			int x = specFreqX(f * 10);
+			if (x < 0) continue;
+			int len = f % majorStep ? 1 : 2;
+			for (int y = SPEC_SEP_Y - len; y < SPEC_SEP_Y; y++) specPut(x, y, SPEC_CHTICK_IDX);
+		}
+		for (int c = 1; c <= 13; c++) {
+			int x = specChannelTickX(c);
+			if (x < 0) continue;
+			for (int y = SPEC_TICK_TOP; y < SPEC_SEP_Y; y++) specPut(x, y, SPEC_CHTICK_IDX);
+		}
+		for (int i = 0; i < (int)SPEC_LTE_MARK_COUNT; i++) {
+			int x = specLteMarkX(i);
+			if (x < 0) continue;
+			for (int y = SPEC_TICK_TOP; y < SPEC_SEP_Y; y++) specPut(x, y, SPEC_CHTICK_IDX);
+		}
+		for (int f = ((int)specStartMhz + 39) / 40 * 40; f < specStartMhz + specSpanMhz; f += 40) {
+			int x = specFreqX(f * 10);
+			if (x < 0) continue;
+			uint8_t markerColor = f % 80 == 0 ? SPEC_80MHZ_IDX : SPEC_40MHZ_IDX;
+			for (int y = SPEC_TICK_TOP; y < SPEC_SEP_Y; y++) specPut(x, y, markerColor);
+		}
+	}
 
 	{
 		const int barW = 100, barH = 8, barX = SPEC_SPRITE_W - barW;
@@ -409,44 +418,83 @@ static void specDrawFrame() {
 
 	specProfMark(PF_DECOR, mark);
 
-	specTftLock();
-	specPushRows(0, SPEC_HEADER_ROWS);
-	mark = micros();
-	tft.setTextSize(1);
-	tft.setTextDatum(TL_DATUM);
-	tft.setCursor(0, 0);
-	tft.setTextColor(TFT_WHITE, TFT_BLACK);
-	int viewEnd = specStartMhz + specSpanMhz;
-	const char *band = specStartMhz < 1880 ? "B3" : (specStartMhz < 2170 && viewEnd >= 2110) ? "B1" : (viewEnd > 2496 && specStartMhz + specSpanMhz / 2 > 2483) ? "B41" : (specStartMhz < 2483 && viewEnd > 2400) ? "WiFi" : "--";
-	tft.printf("St:%u Sp:%u Bd:%s", specStartMhz, specSpanMhz, band);
-
-	tft.setCursor(0, 9);
-	tft.setTextColor(TFT_WHITE, TFT_BLACK);
-#if SPEC_HW_AGC
-	tft.printf("g ? AGC %s ", specHopSpacing == SPEC_CLEAN_SPACING_MHZ ? "CLN" : "COV");
-#else
-	tft.printf("g %d %s %s ", specShownGain, specManualGain >= 0 ? "MAN" : "AGC", specHopSpacing == SPEC_CLEAN_SPACING_MHZ ? "CLN" : "COV");
-#endif
-
-	if (specMarkerOn) {
-		int m = specMarkerMhz10;
-		tft.setTextColor(TFT_YELLOW, TFT_BLACK);
-		tft.printf("%d.%dMHz ", m / 10, m % 10);
-		if (markerX >= 0) tft.printf("%.1fdB", 20.0f * log10f((float)max((int32_t)specLineSmoothed[markerX], (int32_t)1)));
-		else tft.print("--");
+	static uint8_t *shown = nullptr;
+	if (!shown) shown = (uint8_t *)heap_caps_malloc((SPEC_BINS_MAX + 1) / 2 * SPEC_BIG_TOP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	bool changed[SPEC_BIG_TOP];
+	bool headerChanged = false;
+	for (int y = 0; y < SPEC_BIG_TOP; y++) {
+		const uint8_t *row = specBuf + y * SPEC_STRIDE;
+		changed[y] = relabel || !shown || memcmp(row, shown + y * SPEC_STRIDE, SPEC_STRIDE);
+		if (changed[y] && shown) memcpy(shown + y * SPEC_STRIDE, row, SPEC_STRIDE);
+		if (changed[y] && y < SPEC_HEADER_ROWS) headerChanged = true;
 	}
 
+	mark = micros();
+	int viewEnd = specStartMhz + specSpanMhz;
+	const char *band = specStartMhz < 1880 ? "B3" : (specStartMhz < 2170 && viewEnd >= 2110) ? "B1" : (viewEnd > 2496 && specStartMhz + specSpanMhz / 2 > 2483) ? "B41" : (specStartMhz < 2483 && viewEnd > 2400) ? "WiFi" : "--";
+	char title[32], status[24], reading[24] = "";
+	snprintf(title, sizeof(title), "St:%u Sp:%u Bd:%s", specStartMhz, specSpanMhz, band);
+#if SPEC_HW_AGC
+	snprintf(status, sizeof(status), "g ? AGC %s ", specHopSpacing == SPEC_CLEAN_SPACING_MHZ ? "CLN" : "COV");
+#else
+	snprintf(status, sizeof(status), "g %d %s %s ", specShownGain, specManualGain >= 0 ? "MAN" : "AGC", specHopSpacing == SPEC_CLEAN_SPACING_MHZ ? "CLN" : "COV");
+#endif
+	if (specMarkerOn) {
+		int m = specMarkerMhz10;
+		if (markerX >= 0) snprintf(reading, sizeof(reading), "%d.%dMHz %.1fdB", m / 10, m % 10, 20.0f * log10f((float)max((int32_t)specLineSmoothed[markerX], (int32_t)1)));
+		else snprintf(reading, sizeof(reading), "%d.%dMHz --", m / 10, m % 10);
+	}
+	static char lastHeader[80] = "";
+	char header[80];
+	snprintf(header, sizeof(header), "%s|%s|%s", title, status, reading);
+	if (strcmp(header, lastHeader)) headerChanged = true;
 	specProfMark(PF_TEXT, mark);
-	specTftUnlock();
 
-	for (int y = SPEC_HEADER_ROWS; y < SPEC_BIG_TOP; y += SPEC_STRIP_ROWS) {
+	if (headerChanged) {
+		strlcpy(lastHeader, header, sizeof(lastHeader));
 		specTftLock();
-		specPushRows(y, min(SPEC_STRIP_ROWS, SPEC_BIG_TOP - y));
+		specPushRows(0, SPEC_HEADER_ROWS);
+		mark = micros();
+		tft.setTextSize(1);
+		tft.setTextDatum(TL_DATUM);
+		tft.setCursor(0, 0);
+		tft.setTextColor(TFT_WHITE, TFT_BLACK);
+		tft.print(title);
+		tft.setCursor(0, 9);
+		tft.print(status);
+		tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+		tft.setCursor(tft.width() - tft.textWidth(reading), 9);
+		tft.print(reading);
+
+		{
+			const int bw = 14, bh = 8;
+			const int bx = (tft.width() - bw) / 2, by = 9;
+			tft.drawRect(bx, by, bw, bh, TFT_WHITE);
+			const int cx = bx + bw / 2;
+			tft.drawLine(bx + 2, by + bh - 2, cx, by + 1, TFT_GOLD);
+			tft.drawLine(cx, by + 1, bx + bw - 2, by + bh - 2, TFT_GOLD);
+			specTaskBtnX = bx; specTaskBtnY = by; specTaskBtnW = bw; specTaskBtnH = bh;
+		}
+
+		specProfMark(PF_TEXT, mark);
 		specTftUnlock();
 	}
 
-	static int lastStart = -1, lastSpan = -1, lastBins = -1;
-	if (specLabelsDirty || lastStart != (int)specStartMhz || lastSpan != (int)specSpanMhz || lastBins != SPEC_BINS) {
+	for (int y = SPEC_HEADER_ROWS; y < SPEC_BIG_TOP; ) {
+		if (!changed[y]) {
+			y++;
+			continue;
+		}
+		int end = y + 1;
+		for (int r = y + 1; r < min(y + SPEC_STRIP_ROWS, SPEC_BIG_TOP); r++)
+			if (changed[r]) end = r + 1;
+		specTftLock();
+		specPushRows(y, end - y);
+		specTftUnlock();
+		y = end;
+	}
+
+	if (relabel) {
 		specLabelsDirty = false;
 		lastStart = specStartMhz;
 		lastSpan = specSpanMhz;
@@ -460,6 +508,7 @@ static void specDrawFrame() {
 		bool used[SPEC_BINS_MAX] = {false};
 		auto tryLabel = [&](int x, const char *label) {
 			int w = tft.textWidth(label);
+			if (w <= 0 || w > SPEC_SPRITE_W) return;
 			int left = constrain(x - w / 2, 0, SPEC_SPRITE_W - w);
 			for (int k = max(left - 2, 0); k < min(left + w + 2, SPEC_SPRITE_W); k++)
 				if (used[k]) return;

@@ -8,10 +8,9 @@ uint32_t totalRunTime;
 volatile UBaseType_t validTaskCount = 0;
 float cpuUsage0, cpuUsage1;
 TaskStatus_t* taskStatusArray;
-float* taskCpuPercent = nullptr;   // parallel to taskStatusArray: % of the 1s window each task ran
+float* taskCpuPercent = nullptr;
 SemaphoreHandle_t monMutex = xSemaphoreCreateMutex();
 
-// Keyed by task handle: array indices shift when the task count changes.
 static bool monFirstSample = true;
 static unordered_map<TaskHandle_t, uint32_t, std::hash<TaskHandle_t>, std::equal_to<TaskHandle_t>,
 	PsramAllocator<std::pair<const TaskHandle_t, uint32_t>>> prevTaskRuntime;
@@ -19,7 +18,8 @@ static unordered_map<TaskHandle_t, uint32_t, std::hash<TaskHandle_t>, std::equal
 #define STACK_WARN_THRESHOLD_BYTES 256
 #define STACK_WARN_INTERVAL_MS 60000
 struct StackWarnState { char name[configMAX_TASK_NAME_LEN]; unsigned long lastWarned; };
-static StackWarnState stackWarnState[24];
+#define STACK_WARN_MAX 16
+static StackWarnState stackWarnState[STACK_WARN_MAX];
 static int stackWarnCount = 0;
 
 void checkStackHeadroom(const char *name, uint32_t headroomBytes) {
@@ -33,7 +33,7 @@ void checkStackHeadroom(const char *name, uint32_t headroomBytes) {
 			return;
 		}
 	}
-	if (stackWarnCount < 24) {
+	if (stackWarnCount < STACK_WARN_MAX) {
 		strlcpy(stackWarnState[stackWarnCount].name, name, sizeof(stackWarnState[stackWarnCount].name));
 		stackWarnState[stackWarnCount].lastWarned = now;
 		stackWarnCount++;
@@ -45,7 +45,7 @@ void init_mon() {
 	if (xTaskCreatePinnedToCore([](void* _) {
 		unsigned int orgTaskCount = 0;
 		while (1) {
-			if (specPauseTasks) { delay(50); continue; }
+			if (specPauseTasks && !showTaskOverlay) { delay(50); continue; }
 			xSemaphoreTake(monMutex, portMAX_DELAY);
 			const UBaseType_t taskCount = uxTaskGetNumberOfTasks();
 			if (taskCount != orgTaskCount || !taskStatusArray || !taskCpuPercent) {
@@ -68,12 +68,16 @@ void init_mon() {
 				delay(1000);
 				continue;
 			}
-			// Bound by what is allocated (orgTaskCount), not the live task count.
-			const UBaseType_t safeCount = (taskCount < orgTaskCount) ? taskCount : orgTaskCount;
+			const UBaseType_t room = (taskCount < orgTaskCount) ? taskCount : orgTaskCount;
 
 			totalRunTime = portGET_RUN_TIME_COUNTER_VALUE();
-			uxTaskGetSystemState(taskStatusArray, safeCount, &totalRunTime);
+			const UBaseType_t safeCount = uxTaskGetSystemState(taskStatusArray, room, &totalRunTime);
 			validTaskCount = safeCount;
+			if (!safeCount) {
+				xSemaphoreGive(monMutex);
+				delay(100);
+				continue;
+			}
 			uint32_t deltaTotal = totalRunTime - prevRuntime;
 
 			for (UBaseType_t i = 0; i < safeCount; i++) {
@@ -88,7 +92,6 @@ void init_mon() {
 
 				TaskHandle_t h = taskStatusArray[i].xHandle;
 				auto it = prevTaskRuntime.find(h);
-				// First sighting: seed, otherwise runtime since boot counts as this window.
 				uint32_t prev = (it != prevTaskRuntime.end()) ? it->second : taskStatusArray[i].ulRunTimeCounter;
 				uint32_t deltaTask = taskStatusArray[i].ulRunTimeCounter - prev;
 				taskCpuPercent[i] = deltaTotal ? ((float)deltaTask / deltaTotal) * 100.0f : 0.0f;

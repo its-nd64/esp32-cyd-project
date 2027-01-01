@@ -8,25 +8,29 @@
 #include "tech.h"
 #include "hccapx.h"
 #include "whitelist.h"
+#include "lan_clients.h"
 
 QueueHandle_t pktQueue;
 QueueHandle_t pktFreeQueueFast;
 QueueHandle_t pktFreeQueueSlow;
 void queueRawCapture(const uint8_t *payload, uint32_t len, uint64_t ts_us);
+void procExtPacket(wifi_promiscuous_pkt_t *pkt, int pktlen);
 
-// Fixed two-tier pool: small internal-DRAM tier for the ISR, PSRAM overflow.
-// A full pool drops packets. The fast tier stays small: 8-bit internal RAM is scarce.
-constexpr size_t PACKET_SLOT_FAST_COUNT = 2; // internal DRAM, ~8.2KB
+extern uint8_t self_mac_v6[16];
+extern uint8_t gateway_ipv6[16];
+extern uint8_t gateway_mac[6];
+extern uint16_t gateway_lifetime;
+extern bool got_gateway;
+
+constexpr size_t PACKET_SLOT_FAST_COUNT = 1;
 constexpr size_t PACKET_SLOT_COUNT = 256; // PSRAM overflow, 1MiB btw
 constexpr size_t PACKET_SLOT_SIZE = sizeof(wifi_pkt_rx_ctrl_t) + 4096;
 struct alignas(4) PacketSlot { uint8_t bytes[PACKET_SLOT_SIZE]; bool fromFastPool; };
 
-// PS-Poll also reveals a client. Disable with -DSTA_DETECT_EXTENDED=0.
 #ifndef STA_DETECT_EXTENDED
 #define STA_DETECT_EXTENDED 1
 #endif
 
-// 24 is safe: findEapolOffset() checks len, and Null/QoS-Null frames still count for presence.
 #if STA_DETECT_EXTENDED
 #define DATA_FRAME_MIN_LEN 24
 #else
@@ -35,22 +39,216 @@ struct alignas(4) PacketSlot { uint8_t bytes[PACKET_SLOT_SIZE]; bool fromFastPoo
 
 #include "packet_parse.h"
 #include "packet_sessions.h"
+#include "wpa3.h"
+
+extern volatile bool loopActive;
+extern char extrasConnIp[16];
+
+#define DHCP_SEEN_MAX 48
+struct DhcpSeenEntry { Mac mac; bool used; };
+DhcpSeenEntry dhcpSeenList[DHCP_SEEN_MAX];
+
+inline bool dhcpAlreadySeen(const Mac &mac) {
+	for (int i = 0; i < DHCP_SEEN_MAX; i++) if (dhcpSeenList[i].used && dhcpSeenList[i].mac == mac) return true;
+	return false;
+}
+
+inline void dhcpMarkSeen(const Mac &mac) {
+	for (int i = 0; i < DHCP_SEEN_MAX; i++) if (!dhcpSeenList[i].used) { dhcpSeenList[i].mac = mac; dhcpSeenList[i].used = true; return; }
+	dhcpSeenList[0].mac = mac;
+}
+
+inline void check_device_dhcp(const uint8_t *dhcp, const uint8_t *srcMac) {
+	const uint8_t *clientMacRaw = dhcp + 28;
+	Mac clientMac;
+	memcpy(clientMac.data(), clientMacRaw, 6);
+	if (dhcpAlreadySeen(clientMac)) return;
+
+	const uint8_t *opt = dhcp + 240;
+	while (*opt != 255) {
+		uint8_t type = *opt++;
+		uint8_t len = *opt++;
+		if (type == 12 && len > 0) {
+			dhcpMarkSeen(clientMac);
+			log1(TFT_SKYBLUE, "DHCP %02X:%02X:%02X:%02X:%02X:%02X host:%.*s",
+				clientMacRaw[0], clientMacRaw[1], clientMacRaw[2], clientMacRaw[3], clientMacRaw[4], clientMacRaw[5],
+				(int)len, opt);
+			break;
+		}
+		opt += len;
+	}
+}
+
+inline void processLoopPassive(const uint8_t *buf, int len, const uint8_t *srcMac) {
+	if (!extrasConnIp[0] || !buf || !srcMac || len < 40) return;
+
+	static unsigned long lastArpLog = 0, lastDhcpLog = 0;
+	const unsigned long LOG_GAP_MS = 800;
+
+	for (int i = 0; i + 8 < len; ++i) {
+		if (buf[i] == 0xAA && buf[i + 1] == 0xAA && buf[i + 2] == 0x03 &&
+		    buf[i + 3] == 0x00 && buf[i + 4] == 0x00 && buf[i + 5] == 0x00 &&
+		    i + 8 + 28 <= len) {
+			uint16_t ethertype = (buf[i + 6] << 8) | buf[i + 7];
+			if (ethertype == 0x0806) {
+				const uint8_t *arp = buf + i + 8;
+				uint16_t opcode = (arp[6] << 8) | arp[7];
+				if (opcode == 1) {
+					unsigned long now = millis();
+					if (now - lastArpLog >= LOG_GAP_MS) {
+						lastArpLog = now;
+						log1(TFT_CYAN, "loop ARP-req %02X:%02X:%02X:%02X:%02X:%02X for %u.%u.%u.%u",
+							srcMac[0], srcMac[1], srcMac[2], srcMac[3], srcMac[4], srcMac[5],
+							arp[24], arp[25], arp[26], arp[27]);
+					}
+				}
+				break;
+			}
+			if (ethertype == 0x0800 && i + 8 + 20 <= len) {
+				const uint8_t *ip = buf + i + 8;
+				if (ip[9] == 17) {
+					uint8_t ihl = (ip[0] & 0x0F) * 4;
+					if (i + 8 + ihl + 8 <= len) {
+						const uint8_t *udp = ip + ihl;
+						uint16_t sp = (udp[0] << 8) | udp[1];
+						uint16_t dp = (udp[2] << 8) | udp[3];
+						if ((sp == 68 && dp == 67) || (sp == 67 && dp == 68)) {
+							unsigned long now = millis();
+							if (now - lastDhcpLog >= LOG_GAP_MS) {
+								lastDhcpLog = now;
+								log1(TFT_SKYBLUE, "loop DHCP %02X:%02X:%02X:%02X:%02X:%02X %u->%u",
+									srcMac[0], srcMac[1], srcMac[2], srcMac[3], srcMac[4], srcMac[5],
+									sp, dp);
+							}
+							const uint8_t *dhcp = udp + 8;
+							if (i + 8 + ihl + 8 + 240 <= len &&
+							    dhcp[236] == 0x63 && dhcp[237] == 0x82 && dhcp[238] == 0x53 && dhcp[239] == 0x63) {
+								check_device_dhcp(dhcp, srcMac);
+							}
+						}
+					}
+				}
+				break;
+			}
+		}
+
+		if (buf[i] == 0xAA && buf[i + 1] == 0xAA && buf[i + 2] == 0x03 &&
+		    buf[i + 6] == 0x86 && buf[i + 7] == 0xDD && i + 8 + 40 + 8 <= len) {
+			const uint8_t *ip6 = buf + i + 8;
+			if (ip6[6] != 58) continue;
+			const uint8_t *icmp6 = ip6 + 40;
+			if (icmp6[0] == 133) break;
+			if (icmp6[0] == 135) break;
+			if (!got_gateway && icmp6[0] == 134 && i + 8 + 40 + 16 <= len) {
+				const uint8_t *src_ip6 = ip6 + 8;
+				if (memcmp(src_ip6, self_mac_v6, 16) != 0) {
+					uint16_t lifetime = (icmp6[6] << 8) | icmp6[7];
+					if (lifetime != 0) {
+						got_gateway = true;
+						memcpy(gateway_ipv6, src_ip6, 16);
+						memcpy(gateway_mac, srcMac, 6);
+						gateway_lifetime = lifetime;
+						log1(TFT_GREEN, "loop RA gateway %02X:%02X:%02X:%02X:%02X:%02X life %u",
+							srcMac[0], srcMac[1], srcMac[2], srcMac[3], srcMac[4], srcMac[5],
+							lifetime);
+					}
+				}
+				break;
+			}
+		}
+	}
+}
+
+void procExtPacket(wifi_promiscuous_pkt_t *pkt, int pktlen) {
+	procExtPacket2(pkt, pktlen);
+	uint8_t *p = pkt->payload;
+	if (pktlen < 24) return;
+
+	uint16_t fc = p[0] | (p[1] << 8);
+	if (((fc >> 2) & 3) != 2) return;
+	if (fc & 0x0040) return;
+
+	bool to_ds = fc & 0x0100;
+	bool from_ds = fc & 0x0200;
+	bool qos = fc & 0x0080;
+
+	int hdr_len = 24;
+	if (to_ds && from_ds) hdr_len += 6;
+	if (qos) {
+		hdr_len += 2;
+		if (fc & 0x8000) hdr_len += 4;
+	}
+	if (pktlen < hdr_len + 8) return;
+
+	uint8_t *src_mac;
+	if (!to_ds && !from_ds) src_mac = p + 10;
+	else if (!to_ds && from_ds) src_mac = p + 16;
+	else if (to_ds && !from_ds) src_mac = p + 10;
+	else src_mac = p + 24;
+	if (memcmp(src_mac, self_mac, 6) == 0) return;
+
+	uint8_t *snap = p + hdr_len;
+	if (snap[0] != 0xAA || snap[1] != 0xAA || snap[2] != 0x03 ||
+	    snap[3] != 0x00 || snap[4] != 0x00 || snap[5] != 0x00) return;
+
+	uint16_t ethertype = (snap[6] << 8) | snap[7];
+	uint8_t *l3 = snap + 8;
+	int l3len = pktlen - hdr_len - 8;
+
+	Serial.printf("got packet: ethertype=0x%04X, l3len=%d\n", ethertype, l3len);
+
+	if (ethertype == 0x0806) {
+		if (l3len < 28) return;
+		if (((l3[0] << 8) | l3[1]) != 0x0001) return;
+		if (((l3[6] << 8) | l3[7]) != 0x0001) return;
+
+		uint8_t *sha = l3 + 8;
+		uint8_t *spa = l3 + 14;
+		uint8_t *tpa = l3 + 24;
+
+		if (memcmp(sha, self_mac, 6) != 0) clientsUpsert(spa, sha, nullptr);
+
+		return;
+	}
+
+	if (ethertype == 0x86DD) {
+		if (l3len < 48) return;
+		if ((l3[0] >> 4) != 6) return;
+		if (l3[6] != 58) return;
+
+		uint8_t *src_ip = l3 + 8;
+		if (memcmp(src_ip, self_mac_v6, 16) == 0) return;
+
+		uint8_t *icmp6 = l3 + 40;
+		uint8_t type = icmp6[0];
+
+		if (type == 134 && !got_gateway) {
+			if (src_ip[0] != 0xFE || (src_ip[1] & 0xC0) != 0x80) return;
+			uint16_t life = (icmp6[6] << 8) | icmp6[7];
+			if (life == 0) return;
+
+			got_gateway = true;
+			gateway_lifetime = life;
+			memcpy(gateway_ipv6, src_ip, 16);
+			memcpy(gateway_mac, src_mac, 6);
+		}
+	}
+}
 
 void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 	uint8_t *buf = pkt->payload;
-	// Check before reading buf[0]: payload is exactly sig_len bytes and len would underflow.
 	if (pkt->rx_ctrl.sig_len < 4) return;
 	int len = pkt->rx_ctrl.sig_len - 4;
 	uint8_t type = buf[0] & 0x0C, pktSubtype = buf[0] & 0xF0;
 
 	int rssi = pkt->rx_ctrl.rssi;
-	// Spinlock: updateScores() resets these counters concurrently.
 	portENTER_CRITICAL(&packetCountsMux);
 	packetCounts::packetCount++;
 	packetCounts::processedPacketCount++;
 	packetCounts::rssiTmp += rssi;
 	portEXIT_CRITICAL(&packetCountsMux);
 	if (len > 0) queueRawCapture(buf, len, micros());
+	procExtPacket(pkt, len);
 
 	if (type == 0x04) {
 		if (pktSubtype == 0x90 && len >= 20) {
@@ -319,7 +517,6 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 		AP_Info *ap = findAP(apBssid);
 		if (ap && !macInvalid(staMac)) {
 			ap->packetCount++;
-			// Null frames carry no payload, so they do not count toward dataCount.
 			if (!(pktSubtypeData & 0x40)) {
 				ap->dataCount++;
 				packetCounts::dataCount++;
@@ -331,6 +528,13 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 				sta->rssiTmp += rssi; sta->rssiSamples++;
 			}
 		}
+
+		if (extrasConnIp[0] && !(pktSubtypeData & 0x40)) {
+			uint8_t srcRaw[6];
+			memcpy(srcRaw, staMac.data(), 6);
+			if (fromDS) memcpy(srcRaw, apBssid.data(), 6);
+			processLoopPassive(buf, len, srcRaw);
+		}
 	}
 	xSemaphoreGive(apsMutex);
 }
@@ -338,7 +542,6 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 void IRAM_ATTR onPacket(void *buf, wifi_promiscuous_pkt_type_t type) {
 	wifi_promiscuous_pkt_t *pkt = (wifi_promiscuous_pkt_t*)buf;
 	if (pkt->rx_ctrl.rx_state != 0) return;
-	// A corrupt sig_len would overrun the heap.
 	if (pkt->rx_ctrl.sig_len < 4 || pkt->rx_ctrl.sig_len > 4096) return;
 	quickPeekCounter++;
 	packetCounts::offeredPacketCount++;
@@ -380,12 +583,17 @@ void init_packet_processor() {
 
 	if (xTaskCreatePinnedToCore([](void *_) {
 		PacketSlot *slot;
+		static unsigned long lastRs = 0;
 		while (1) {
 			while (xQueueReceive(pktQueue, &slot, 0) == pdTRUE) {
 				handlePacket((wifi_promiscuous_pkt_t*)slot->bytes);
 				xQueueSend(slot->fromFastPool ? pktFreeQueueFast : pktFreeQueueSlow, &slot, portMAX_DELAY);
 			}
+			if (extrasConnIp[0] && !got_gateway && millis() - lastRs >= 500) {
+				lastRs = millis();
+				send_rs();
+			}
 			delay(1);
 		}
-	}, "pkt proc", 3600, NULL, 2, NULL, 0) != pdPASS) DBG("failed to create pkt proc task\n");
+	}, "pkt proc", 2600, NULL, 2, NULL, 0) != pdPASS) DBG("failed to create pkt proc task\n");
 }
