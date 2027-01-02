@@ -105,6 +105,9 @@ void startSnifferWifi() {
 		extrasNetInit();
 		wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
 		cfg.nvs_enable = false;
+		cfg.static_rx_buf_num = 6;
+		cfg.dynamic_rx_buf_num = 16;
+		cfg.ampdu_rx_enable = 0;
 		extrasHeapLog("startSnifferWifi before init");
 		esp_err_t err = extrasChk("startSnifferWifi: init", esp_wifi_init(&cfg));
 		if (err == ESP_OK) err = extrasChk("startSnifferWifi: set_storage", esp_wifi_set_storage(WIFI_STORAGE_RAM));

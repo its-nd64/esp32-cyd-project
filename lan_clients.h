@@ -1,5 +1,6 @@
 #pragma once
 #include "Arduino.h"
+#include "esp_heap_caps.h"
 
 enum OsGuess : uint8_t { OS_UNKNOWN = 0, OS_APPLE, OS_ANDROID, OS_WINDOWS, OS_FIREFOX, OS_LINUX };
 
@@ -82,7 +83,7 @@ struct LanClient { uint8_t ip[4]; uint8_t mac[6]; char hostname[24]; uint32_t la
 
 #define LAN_CLIENT_TIMEOUT_MS 300000
 #define LAN_SCAN_WINDOW_MS 5000
-LanClient lanClients[LAN_CLIENT_MAX];
+LanClient *lanClients = nullptr;
 int lanClientCount = 0;
 uint32_t lanClientDropCount = 0;
 SemaphoreHandle_t lanMutex = NULL;
@@ -98,6 +99,8 @@ inline void clientsUpsert(const uint8_t *ip, const uint8_t mac[6], const char *h
 	if (!mac[0] && !mac[1] && !mac[2] && !mac[3] && !mac[4] && !mac[5]) return;
 	if (!lanMutex) lanMutex = xSemaphoreCreateMutex();
 	xSemaphoreTake(lanMutex, portMAX_DELAY);
+	if (!lanClients) lanClients = (LanClient *)heap_caps_calloc(LAN_CLIENT_MAX, sizeof(LanClient), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	if (!lanClients) { xSemaphoreGive(lanMutex); return; }
 	int idx = -1;
 	for (int i = 0; i < lanClientCount; i++) {
 		if (!memcmp(lanClients[i].mac, mac, 6)) { idx = i; break; }
