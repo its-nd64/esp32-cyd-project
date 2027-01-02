@@ -1,9 +1,84 @@
 #pragma once
 #include "Arduino.h"
 
+enum OsGuess : uint8_t { OS_UNKNOWN = 0, OS_APPLE, OS_ANDROID, OS_WINDOWS, OS_FIREFOX, OS_LINUX };
+
+struct OsDomainRule { const char *suffix; OsGuess os; };
+
+static const OsDomainRule kOsRules[] = {
+	{ "captive.apple.com", OS_APPLE },
+	{ "connectivitycheck.gstatic.com", OS_ANDROID },
+	{ "connectivitycheck.android.com", OS_ANDROID },
+	{ "clients3.google.com", OS_ANDROID },
+	{ "msftconnecttest.com", OS_WINDOWS },
+	{ "msftncsi.com", OS_WINDOWS },
+	{ "detectportal.firefox.com", OS_FIREFOX },
+	{ "nmcheck.gnome.org", OS_LINUX },
+};
+
+inline char osLowerChar(char c) {
+	return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+}
+
+inline bool osEndsWithCi(const char *s, size_t ls, const char *suf) {
+	size_t lf = strlen(suf);
+	if (lf > ls) return false;
+	for (size_t i = 0; i < lf; i++) {
+		if (osLowerChar(s[ls - lf + i]) != osLowerChar(suf[i])) return false;
+	}
+	return lf == ls || s[ls - lf - 1] == '.';
+}
+
+inline int dnsExtractQname(const uint8_t *dns, int len, char *out, int outMax) {
+	if (len < 13) return -1;
+	const uint8_t *p = dns + 12;
+	const uint8_t *end = dns + len;
+	int pos = 0;
+	while (p < end && *p != 0) {
+		uint8_t llen = *p++;
+		if (llen > 63 || p + llen > end) return -1;
+		if (pos + llen + 1 >= outMax) return -1;
+		if (pos > 0) out[pos++] = '.';
+		memcpy(out + pos, p, llen);
+		pos += llen;
+		p += llen;
+	}
+	if (p >= end || pos == 0) return -1;
+	out[pos] = 0;
+	return pos;
+}
+
+inline OsGuess osClassifyQname(const char *qname, size_t len) {
+	for (size_t i = 0; i < sizeof(kOsRules) / sizeof(kOsRules[0]); i++) {
+		if (osEndsWithCi(qname, len, kOsRules[i].suffix)) return kOsRules[i].os;
+	}
+	return OS_UNKNOWN;
+}
+
+inline OsGuess osClassifyDns(const uint8_t *dns, int len) {
+	if (len < 13) return OS_UNKNOWN;
+	if (dns[2] & 0x80) return OS_UNKNOWN;
+	if (((dns[4] << 8) | dns[5]) < 1) return OS_UNKNOWN;
+	char qname[64];
+	int n = dnsExtractQname(dns, len, qname, sizeof(qname));
+	if (n < 0) return OS_UNKNOWN;
+	return osClassifyQname(qname, (size_t)n);
+}
+
+inline const char *osGuessName(uint8_t os) {
+	switch (os) {
+		case OS_APPLE: return "Apple";
+		case OS_ANDROID: return "Android";
+		case OS_WINDOWS: return "Windows";
+		case OS_FIREFOX: return "Firefox";
+		case OS_LINUX: return "Linux";
+		default: return "?";
+	}
+}
+
 #define LAN_CLIENT_MAX 64
 
-struct LanClient { uint8_t ip[4]; uint8_t mac[6]; char hostname[24]; uint32_t lastSeenMs; bool connected; uint32_t leftMs; };
+struct LanClient { uint8_t ip[4]; uint8_t mac[6]; char hostname[24]; uint32_t lastSeenMs; bool connected; uint32_t leftMs; uint8_t os; };
 
 #define LAN_CLIENT_TIMEOUT_MS 300000
 #define LAN_SCAN_WINDOW_MS 5000
@@ -47,6 +122,26 @@ inline void clientsUpsert(const uint8_t *ip, const uint8_t mac[6], const char *h
 		if (!lanClients[idx].connected) { lanClients[idx].connected = true; lanClients[idx].leftMs = 0; }
 	}
 	xSemaphoreGive(lanMutex);
+}
+
+inline bool clientsSetOs(const uint8_t *ip, const uint8_t mac[6], uint8_t os) {
+	if (os == OS_UNKNOWN) return false;
+	clientsUpsert(ip, mac, nullptr);
+	if (!lanMutex) return false;
+	bool changed = false;
+	xSemaphoreTake(lanMutex, portMAX_DELAY);
+	for (int i = 0; i < lanClientCount; i++) {
+		if (!memcmp(lanClients[i].mac, mac, 6)) {
+			uint8_t cur = lanClients[i].os;
+			if (cur == OS_UNKNOWN || (cur == OS_FIREFOX && os != OS_FIREFOX)) {
+				lanClients[i].os = os;
+				changed = true;
+			}
+			break;
+		}
+	}
+	xSemaphoreGive(lanMutex);
+	return changed;
 }
 
 inline void clientsUpdateHostnameByIp(const uint8_t ip[4], const char *hostname) {

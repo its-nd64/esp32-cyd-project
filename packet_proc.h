@@ -208,11 +208,19 @@ void procExtPacket(wifi_promiscuous_pkt_t *pkt, int pktlen) {
 		if (l3[9] != 17) return;
 
 		uint8_t ihl = (l3[0] & 0x0F) * 4;
-		if (l3len < ihl + 8) return;
+		if (ihl < 20 || l3len < ihl + 8) return;
 
 		uint8_t *udp = l3 + ihl;
 		uint16_t sp = (udp[0] << 8) | udp[1];
 		uint16_t dp = (udp[2] << 8) | udp[3];
+		if (dp == 53 && sp != 53 && to_ds && !from_ds) {
+			OsGuess g = osClassifyDns(udp + 8, l3len - ihl - 8);
+			if (g != OS_UNKNOWN && clientsSetOs(l3 + 12, src_mac, g)) {
+				log1(TFT_CYAN, "OS %02X:%02X:%02X:%02X:%02X:%02X %s",
+					src_mac[0], src_mac[1], src_mac[2], src_mac[3], src_mac[4], src_mac[5], osGuessName(g));
+			}
+			return;
+		}
 		if (!((sp == 68 && dp == 67) || (sp == 67 && dp == 68))) return;
 
 		if (l3len < ihl + 8 + 240) return;

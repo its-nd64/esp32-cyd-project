@@ -413,6 +413,7 @@ void drawClientList() {
 		sprite.setTextColor(isGateway ? TFT_GOLD : TFT_WHITE);
 		sprite.setCursor(10, innerTop + i * LAN_ROW_H);
 		sprite.printf("%u.%u.%u.%3u  %s", c.ip[0], c.ip[1], c.ip[2], c.ip[3], lanMacLabel(c.mac));
+		if (c.os) sprite.printf("  %s", osGuessName(c.os));
 		if (c.hostname[0]) sprite.printf("  %s", c.hostname);
 	}
 	int totalForScrollbar = lanClientCount;

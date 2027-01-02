@@ -135,8 +135,13 @@ void trackEapolMessage(AP_Info &ap, STA_Info &sta, uint8_t *rawFrame, int rawLen
 		return;
 	}
 
-	if (!strcmp(name, "M3") && info.replayCounter == 0) {
-		logBoth(TFT_ORANGE, "M3 with replay counter 0 from AP:%s", ap.ssid[0] ? ap.ssid : formatMac(ap.bssid));
+	// Anything that isn't M2 takes the "-1" branch below; guard replayCounter==0
+	// for all of those (M3/M4/unrecognized), not just M3 -- M4 with replayCounter==0
+	// previously underflowed the uint64_t subtraction instead of returning early.
+	if (strcmp(name, "M2") && info.replayCounter == 0) {
+		if (!strcmp(name, "M3")) {
+			logBoth(TFT_ORANGE, "M3 with replay counter 0 from AP:%s", ap.ssid[0] ? ap.ssid : formatMac(ap.bssid));
+		}
 		return;
 	}
 	uint64_t m1Replay = (!strcmp(name, "M2")) ? info.replayCounter : info.replayCounter - 1;
