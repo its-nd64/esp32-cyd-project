@@ -48,6 +48,17 @@ extern char extrasConnIp[16];
 struct DhcpSeenEntry { Mac mac; bool used; };
 DhcpSeenEntry dhcpSeenList[DHCP_SEEN_MAX];
 
+inline void markStaLeft(STA_Info &sta) {
+	if (!sta.connected) return;
+	sta.connected = false;
+	sta.leftMs = millis();
+}
+
+inline void markStaSeen(STA_Info &sta) {
+	sta.lastSeenMs = millis();
+	if (!sta.connected) { sta.connected = true; sta.leftMs = 0; }
+}
+
 inline bool dhcpAlreadySeen(const Mac &mac) {
 	for (int i = 0; i < DHCP_SEEN_MAX; i++) if (dhcpSeenList[i].used && dhcpSeenList[i].mac == mac) return true;
 	return false;
@@ -58,24 +69,40 @@ inline void dhcpMarkSeen(const Mac &mac) {
 	dhcpSeenList[0].mac = mac;
 }
 
-inline void check_device_dhcp(const uint8_t *dhcp, const uint8_t *srcMac) {
+inline void check_device_dhcp(const uint8_t *dhcp, const uint8_t *dhcpEnd, const uint8_t *srcMac) {
 	const uint8_t *clientMacRaw = dhcp + 28;
 	Mac clientMac;
 	memcpy(clientMac.data(), clientMacRaw, 6);
-	if (dhcpAlreadySeen(clientMac)) return;
 
 	const uint8_t *opt = dhcp + 240;
-	while (*opt != 255) {
+	uint8_t msgType = 0;
+	const uint8_t *hostnameOpt = nullptr;
+	uint8_t hostnameLen = 0;
+	// Bound every read against the real end of the captured frame -- the
+	// previous version trusted a 0xFF terminator that an attacker-crafted
+	// frame is never obligated to include, causing an out-of-bounds read
+	// (and a possible adjacent-memory leak via the hostname log below).
+	while (opt < dhcpEnd && *opt != 255) {
+		if (opt + 2 > dhcpEnd) break;
 		uint8_t type = *opt++;
 		uint8_t len = *opt++;
-		if (type == 12 && len > 0) {
-			dhcpMarkSeen(clientMac);
-			log1(TFT_SKYBLUE, "DHCP %02X:%02X:%02X:%02X:%02X:%02X host:%.*s",
-				clientMacRaw[0], clientMacRaw[1], clientMacRaw[2], clientMacRaw[3], clientMacRaw[4], clientMacRaw[5],
-				(int)len, opt);
-			break;
-		}
+		if (opt + len > dhcpEnd) break;
+		if (type == 53 && len >= 1) msgType = opt[0];
+		else if (type == 12 && len > 0) { hostnameOpt = opt; hostnameLen = len; }
 		opt += len;
+	}
+
+	if (msgType == 7) {
+		lanClientMarkLeftByMac(clientMacRaw);
+		return;
+	}
+
+	if (dhcpAlreadySeen(clientMac)) return;
+	if (hostnameOpt) {
+		dhcpMarkSeen(clientMac);
+		log1(TFT_SKYBLUE, "DHCP %02X:%02X:%02X:%02X:%02X:%02X host:%.*s",
+			clientMacRaw[0], clientMacRaw[1], clientMacRaw[2], clientMacRaw[3], clientMacRaw[4], clientMacRaw[5],
+			(int)hostnameLen, hostnameOpt);
 	}
 }
 
@@ -93,7 +120,7 @@ void procExtPacket(wifi_promiscuous_pkt_t *pkt, int pktlen) {
 	// callback, even though this bit stays set. So we do NOT gate on it here
 	// -- doing so discards legitimate already-decrypted frames (confirmed:
 	// this was wrongly added and broke capture on the connected AP).
-	if (fc & 0x0040) return; // Null/QoS-Null: no payload to parse
+	if (fc & 0x0040) return; // Null/QoS-Null
 
 	bool to_ds = fc & 0x0100;
 	bool from_ds = fc & 0x0200;
@@ -156,11 +183,21 @@ void procExtPacket(wifi_promiscuous_pkt_t *pkt, int pktlen) {
 		if (((l3[0] << 8) | l3[1]) != 0x0001) return;
 		if (((l3[6] << 8) | l3[7]) != 0x0001) return;
 
+		uint16_t op = (l3[2] << 8) | l3[3];
 		uint8_t *sha = l3 + 8;
 		uint8_t *spa = l3 + 14;
 		uint8_t *tpa = l3 + 24;
+		bool gratuitous = !memcmp(spa, tpa, 4);
 
-		if (memcmp(sha, self_mac, 6) != 0) clientsUpsert(spa, sha, nullptr);
+		if (memcmp(sha, self_mac, 6) != 0) {
+			clientsUpsert(spa, sha, nullptr);
+			if (gratuitous) {
+				log1(TFT_CYAN, "Gratuitous ARP %s: %02X:%02X:%02X:%02X:%02X:%02X %d.%d.%d.%d",
+					op == 0x0002 ? "reply" : "request",
+					sha[0], sha[1], sha[2], sha[3], sha[4], sha[5],
+					spa[0], spa[1], spa[2], spa[3]);
+			}
+		}
 
 		return;
 	}
@@ -182,7 +219,8 @@ void procExtPacket(wifi_promiscuous_pkt_t *pkt, int pktlen) {
 		uint8_t *dhcp = udp + 8;
 		if (dhcp[236] != 0x63 || dhcp[237] != 0x82 || dhcp[238] != 0x53 || dhcp[239] != 0x63) return;
 
-		check_device_dhcp(dhcp, src_mac);
+		const uint8_t *dhcpEnd = dhcp + (l3len - ihl - 8);
+		check_device_dhcp(dhcp, dhcpEnd, src_mac);
 		return;
 	}
 
@@ -243,7 +281,10 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 			if (ap) {
 				ap->dataCount++;
 #if STA_DETECT_EXTENDED
-				if (!macInvalid(staMac)) findOrCreateSTA(*ap, staMac, " (ba)");
+				if (!macInvalid(staMac)) {
+					STA_Info *staBa = findOrCreateSTA(*ap, staMac, " (ba)");
+					if (staBa) markStaSeen(*staBa);
+				}
 #endif
 			}
 			xSemaphoreGive(apsMutex);
@@ -272,25 +313,26 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 	xSemaphoreTake(apsMutex, portMAX_DELAY);
 
 	if (type == 0x00) {
-		if (pktSubtype == 0xC0) {
-			packetCounts::deauthCount++;
+		if (pktSubtype == 0xC0 || pktSubtype == 0xA0) {
+			bool isDeauth = pktSubtype == 0xC0;
+			if (isDeauth) packetCounts::deauthCount++;
 			if (isBroadcast(macTo)) {
 				char fromBuf[40];
 				snprintf(fromBuf, sizeof(fromBuf), "%s", BSSID2NAME(macFrom));
-				log1(TFT_RED, "Deauth Broadcast: %s", fromBuf);
+				log1(TFT_RED, "%s Broadcast: %s", isDeauth ? "Deauth" : "Disassoc", fromBuf);
 			} else {
 				MacNamePair names = resolveMacNames(macFrom, macTo);
-				log1(TFT_RED, "Deauth: %s -> %s", names.from, names.to);
+				log1(TFT_RED, "%s: %s -> %s", isDeauth ? "Deauth" : "Disassoc", names.from, names.to);
 			}
 
 			uint16_t reason = (len >= 26) ? (buf[24] | (buf[25] << 8)) : 0;
-			if (reason == 15 || reason == 2) {
-				AP_Info *apFrom = findAP(macFrom);
-				bool fromAP = apFrom != nullptr;
-				Mac staMac = fromAP ? macTo : macFrom;
-				AP_Info *ap = fromAP ? apFrom : findAP(macTo);
-				STA_Info *sta = (ap && !macInvalid(staMac)) ? findSTA(*ap, staMac) : nullptr;
-				if (ap && sta) {
+			AP_Info *apFrom = findAP(macFrom);
+			bool fromAP = apFrom != nullptr;
+			Mac staMac = fromAP ? macTo : macFrom;
+			AP_Info *ap = fromAP ? apFrom : findAP(macTo);
+			STA_Info *sta = (ap && !macInvalid(staMac)) ? findSTA(*ap, staMac) : nullptr;
+			if (ap && sta) {
+				if (isDeauth && (reason == 15 || reason == 2)) {
 					bool waitingOnM3 = false;
 					for (auto &kv : sta->sessions) {
 						if (kv.second.state == ST_M2) { waitingOnM3 = true; break; }
@@ -299,6 +341,7 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 						logBoth(TFT_RED, "Wrong password (deauth reason %d): %s", reason, ap->ssid[0] ? ap->ssid : formatMac(ap->bssid));
 					}
 				}
+				markStaLeft(*sta);
 			}
 		}
 		else if (pktSubtype == 0x80) {
@@ -501,6 +544,7 @@ void handlePacket(wifi_promiscuous_pkt_t *pkt) {
 			if (sta) {
 				sta->packetCount++;
 				sta->rssiTmp += rssi; sta->rssiSamples++;
+				markStaSeen(*sta);
 			}
 		}
 
@@ -553,6 +597,7 @@ void init_packet_processor() {
 	if (xTaskCreatePinnedToCore([](void *_) {
 		PacketSlot *slot;
 		static unsigned long lastRs = 0;
+		static unsigned long lastLanAgeOut = 0;
 		while (1) {
 			while (xQueueReceive(pktQueue, &slot, 0) == pdTRUE) {
 				handlePacket((wifi_promiscuous_pkt_t*)slot->bytes);
@@ -562,7 +607,11 @@ void init_packet_processor() {
 				lastRs = millis();
 				send_rs();
 			}
+			if (millis() - lastLanAgeOut >= 5000) {
+				lastLanAgeOut = millis();
+				lanClientsAgeOut();
+			}
 			delay(1);
 		}
-	}, "pkt proc", 2600, NULL, 2, NULL, 0) != pdPASS) DBG("failed to create pkt proc task\n");
+	}, "pkt proc", 3500, NULL, 2, NULL, 0) != pdPASS) DBG("failed to create pkt proc task\n");
 }

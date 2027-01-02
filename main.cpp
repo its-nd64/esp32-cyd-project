@@ -400,6 +400,7 @@ void setup() {
 	esp_wifi_set_promiscuous_ctrl_filter(&filter);
 
 	esp_wifi_set_promiscuous(true);
+	start();
 
 	DBG("heap after wifi+packet_proc: internal free=%u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 
@@ -472,6 +473,7 @@ void setup() {
 	if (xTaskCreatePinnedToCore([](void* _) {
 		while (1) {
 			delay(1000);
+			lanScanTick();
 			if (specPauseTasks) continue;
 			updateScores();
 
@@ -504,6 +506,23 @@ void setup() {
 			(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
 			(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 		log1(TFT_RED, "FAILED: update task (low RAM) - scoring/stats frozen");
+	}
+	if (xTaskCreatePinnedToCore([](void* _) {
+		while (1) {
+			if (!lanScanning || extrasConnState != EXTRAS_CONN_CONNECTED) { delay(50); continue; }
+			uint8_t target[4] = { lanSelfIp[0], lanSelfIp[1], lanSelfIp[2], 0 };
+			for (int host = 1; host <= 254 && lanScanning && extrasConnState == EXTRAS_CONN_CONNECTED; host++) {
+				target[3] = host;
+				if (memcmp(target, lanSelfIp, 4) != 0) sendArpRequest(target);
+				delay(20);
+			}
+			while (lanScanning) delay(50);
+		}
+	}, "arpscan", 3000, NULL, 3, NULL, 1) != pdPASS) {
+		DBG("failed to create arpscan task, free=%u largest(INTERNAL)=%u largest(8BIT)=%u\n",
+			(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+			(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+		log1(TFT_RED, "FAILED: arpscan task (low RAM) - active LAN scan dead");
 	}
 	if (xTaskCreatePinnedToCore([](void* _) { // i need a way to still access serial commands while spectrum is active
 		while (1) {

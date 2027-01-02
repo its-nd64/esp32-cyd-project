@@ -3,6 +3,7 @@
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_mac.h"
+#include "lwip/pbuf.h"
 #include "esp_heap_caps.h"
 #include "nvs_flash.h"
 #include "nvs.h"
@@ -26,6 +27,31 @@ extern uint16_t gateway_lifetime;
 extern bool got_gateway;
 
 static void extrasNetInit();
+
+void sendArpRequest(const uint8_t targetIp[4]) {
+	struct pbuf *pbuf = pbuf_alloc(PBUF_RAW, 14 + 28, PBUF_RAM);
+	if (!pbuf) return;
+	uint8_t *buf = (uint8_t *)pbuf->payload;
+
+	memcpy(buf, broadcast_mac, 6);
+	memcpy(buf + 6, self_mac, 6);
+	buf[12] = 0x08;
+	buf[13] = 0x06;
+
+	uint8_t *arp = buf + 14;
+	arp[0] = 0x00; arp[1] = 0x01;
+	arp[2] = 0x08; arp[3] = 0x00;
+	arp[4] = 6;
+	arp[5] = 4;
+	arp[6] = 0x00; arp[7] = 0x01;
+	memcpy(arp + 8, self_mac, 6);
+	memcpy(arp + 14, lanSelfIp, 4);
+	memset(arp + 18, 0, 6);
+	memcpy(arp + 24, targetIp, 4);
+
+	esp_netif_transmit_wrap(esp_netif, pbuf->payload, pbuf->len, pbuf);
+	pbuf_free(pbuf);
+}
 
 static void extrasHeapLog(const char *tag) {
 	printf("%s: heap free=%u min=%u largest=%u\n", tag, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
@@ -232,6 +258,7 @@ static void extrasClearLan() {
 	lanSelfKnown = false;
 	lanGatewayKnown = false;
 	if (lanMutex) xSemaphoreGive(lanMutex);
+	lanScanning = false;
 }
 
 static void extrasWifiEventHandler(void *arg, esp_event_base_t base, int32_t id, void *data) {
@@ -244,6 +271,9 @@ static void extrasWifiEventHandler(void *arg, esp_event_base_t base, int32_t id,
 				extrasConnState = EXTRAS_CONN_CONNECTED;
 				saveApPassword(extrasConnMac, extrasApPassword);
 				kbLogAdd("L2 associated + authenticated");
+
+				hopPaused = true;
+				esp_wifi_set_channel(extrasConnChannel, WIFI_SECOND_CHAN_NONE);
 
 				esp_wifi_set_promiscuous_rx_cb(onPacket);
 				wifi_promiscuous_filter_t filter;
@@ -273,6 +303,7 @@ static void extrasWifiEventHandler(void *arg, esp_event_base_t base, int32_t id,
 				memset(gateway_ip, 0, 4);
 				memset(gateway_mac, 0, 6);
 				extrasConnIp[0] = 0;
+				extrasConnChannel = 0;
 				extrasConnState = EXTRAS_CONN_IDLE;
 				display_draw();
 			}
@@ -291,6 +322,8 @@ static void extrasWifiEventHandler(void *arg, esp_event_base_t base, int32_t id,
 			extrasKbShift = false;
 			extrasKbSymbols = false;
 			display_draw();
+
+            start2();
 		}
 	}
 }
@@ -340,7 +373,6 @@ void extrasConnectToAp(const Mac &bssid, const char *ssid, uint8_t channel) {
 	extrasChk("extrasConnectToAp: reset_filter", esp_wifi_set_promiscuous_filter(&resetFilter));
 	resetFilter.filter_mask = WIFI_PROMIS_CTRL_FILTER_MASK_ALL;
 	extrasChk("extrasConnectToAp: reset_ctrl_filter", esp_wifi_set_promiscuous_ctrl_filter(&resetFilter));
-	printf("extrasConnectToAp: offlineLoop=%d e1=%d loop2=%d\n", (int)offlineLoopActive, (int)e1_enable, (int)loop2_active);
 
 	extrasNetInit();
 
@@ -371,6 +403,7 @@ void extrasConnectToAp(const Mac &bssid, const char *ssid, uint8_t channel) {
 	extrasConnMac = bssid;
 	snprintf(extrasConnSsid, sizeof(extrasConnSsid), "%s", ssid);
 	extrasConnIp[0] = 0;
+	extrasConnChannel = channel;
 	extrasConnState = EXTRAS_CONN_CONNECTING;
 
 	esp_err_t err = extrasChk("extrasConnectToAp: set_bandwidth", esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20));
@@ -386,13 +419,20 @@ void extrasConnectToAp(const Mac &bssid, const char *ssid, uint8_t channel) {
 }
 
 void extrasDisconnectAp() {
-	loopActive = false;
+	loop1lActive = false;
+	loop2lActive = false;
+	loop3lActive = false;
+	loop4lActive = false;
+	loop5lActive = false;
+	loop6lActive = false;
+	loop7lActive = false;
 	extrasClearLan();
 	got_gateway = false;
 	gateway_lifetime = 0;
 	memset(gateway_ip, 0, 4);
 	memset(gateway_mac, 0, 6);
 	extrasConnIp[0] = 0;
+	extrasConnChannel = 0;
 	extrasConnState = EXTRAS_CONN_IDLE;
 	extrasChk("extrasDisconnectAp: promiscuous_off", esp_wifi_set_promiscuous(false));
 	extrasDiscFlag = false;
@@ -410,6 +450,8 @@ bool handleExtrasKbTouch(bool touched, int16_t x, int16_t y, unsigned long now, 
 
 	static unsigned long kbDownTime = 0;
 	static bool kbDownOnBksp = false, kbHoldFired = false;
+	static int16_t kbDownX = 0, kbDownY = 0;
+	static bool kbSwipeFired = false;
 	const unsigned long KB_BKSP_HOLD_MS = 500;
 
 	if (touched) {
@@ -418,6 +460,9 @@ bool handleExtrasKbTouch(bool touched, int16_t x, int16_t y, unsigned long now, 
 			kbDownTime = now;
 			kbDownOnBksp = false;
 			kbHoldFired = false;
+			kbDownX = x;
+			kbDownY = y;
+			kbSwipeFired = false;
 			int row, col;
 			if (touchGesture::wasTouched) {
 			} else if (findKbFieldAt(x, y)) {
@@ -511,6 +556,24 @@ bool handleExtrasKbTouch(bool touched, int16_t x, int16_t y, unsigned long now, 
 			kbHoldFired = true;
 			kbFieldRefresh();
 		}
+		if (!kbSwipeFired && extrasKeyboardOpen) {
+			int dx = x - kbDownX, dy = y - kbDownY;
+			if (dx <= -touchGesture::SWIPE_MIN_DIST && abs(dy) <= touchGesture::SWIPE_MAX_VERT) {
+				kbSwipeFired = true;
+				if (kbPurpose == KB_PURPOSE_PASSWORD && extrasConnState != EXTRAS_CONN_CONNECTED) {
+					bool sniffing = true;
+					esp_wifi_get_promiscuous(&sniffing);
+					if (!sniffing) extrasDisconnectAp();
+				}
+				extrasKeyboardOpen = false;
+				extrasKbBuffer[0] = 0;
+				extrasKbLen = 0;
+				extrasKbShift = false;
+				extrasKbSymbols = false;
+				kbPurpose = KB_PURPOSE_PASSWORD;
+				display_draw();
+			}
+		}
 	} else {
 		kbTouch = false;
 	}
@@ -597,9 +660,10 @@ bool handleExtrasOverlayTouch(bool touched, int16_t x, int16_t y, unsigned long 
 			display_draw();
 		} else if (extrasClientsOpen) {
 			const bool tap = abs(dx) < EXTRAS_TAP_SLACK && abs(dy) < EXTRAS_TAP_SLACK;
-			if (tap && uiHit(lanBackRect, extrasDownX, extrasDownY)) extrasClientsOpen = false;
-			else if (tap && uiHit(lanScanRect, extrasDownX, extrasDownY)) clientsReset();
-			else if (!tap && abs(dy) > abs(dx)) lanScroll = max(0, lanScroll + (dy < 0 ? 1 : -1) * max(1, lanVisibleRows - 1));
+			const bool swipe = !tap && abs(dx) >= touchGesture::SWIPE_MIN_DIST && abs(dy) <= touchGesture::SWIPE_MAX_VERT;
+			if (tap && uiHit(lanScanRect, extrasDownX, extrasDownY)) { clientsReset(); lanScanStart(); }
+			else if (swipe && dx < 0) extrasClientsOpen = false;
+			else if (!tap && !swipe && abs(dy) > abs(dx)) lanScroll = max(0, lanScroll + (dy < 0 ? 1 : -1) * max(1, lanVisibleRows - 1));
 			display_draw();
 		} else if (uiHit(clientListBtnRect, extrasDownX, extrasDownY) && abs(dx) < EXTRAS_TAP_SLACK && abs(dy) < EXTRAS_TAP_SLACK) {
 			extrasClientsOpen = true;
@@ -607,12 +671,42 @@ bool handleExtrasOverlayTouch(bool touched, int16_t x, int16_t y, unsigned long 
 			display_draw();
 		} else if (uiHit(loopBtnRect, extrasDownX, extrasDownY) && abs(dx) < EXTRAS_TAP_SLACK && abs(dy) < EXTRAS_TAP_SLACK) {
 			if (extrasConnState == EXTRAS_CONN_CONNECTED) {
-				loopActive = !loopActive;
+				loop1lActive = !loop1lActive;
+				display_draw();
+			}
+		} else if (uiHit(loop2lBtnRect, extrasDownX, extrasDownY) && abs(dx) < EXTRAS_TAP_SLACK && abs(dy) < EXTRAS_TAP_SLACK) {
+			if (extrasConnState == EXTRAS_CONN_CONNECTED) {
+				loop2lActive = !loop2lActive;
+				display_draw();
+			}
+		} else if (uiHit(loop3lBtnRect, extrasDownX, extrasDownY) && abs(dx) < EXTRAS_TAP_SLACK && abs(dy) < EXTRAS_TAP_SLACK) {
+			if (extrasConnState == EXTRAS_CONN_CONNECTED) {
+				loop3lActive = !loop3lActive;
+				display_draw();
+			}
+		} else if (uiHit(loop4lBtnRect, extrasDownX, extrasDownY) && abs(dx) < EXTRAS_TAP_SLACK && abs(dy) < EXTRAS_TAP_SLACK) {
+			if (extrasConnState == EXTRAS_CONN_CONNECTED) {
+				loop4lActive = !loop4lActive;
+				display_draw();
+			}
+		} else if (uiHit(loop5lBtnRect, extrasDownX, extrasDownY) && abs(dx) < EXTRAS_TAP_SLACK && abs(dy) < EXTRAS_TAP_SLACK) {
+			if (extrasConnState == EXTRAS_CONN_CONNECTED) {
+				loop5lActive = !loop5lActive;
+				display_draw();
+			}
+		} else if (uiHit(loop6lBtnRect, extrasDownX, extrasDownY) && abs(dx) < EXTRAS_TAP_SLACK && abs(dy) < EXTRAS_TAP_SLACK) {
+			if (extrasConnState == EXTRAS_CONN_CONNECTED) {
+				loop6lActive = !loop6lActive;
+				display_draw();
+			}
+		} else if (uiHit(loop7lBtnRect, extrasDownX, extrasDownY) && abs(dx) < EXTRAS_TAP_SLACK && abs(dy) < EXTRAS_TAP_SLACK) {
+			if (extrasConnState == EXTRAS_CONN_CONNECTED) {
+				loop7lActive = !loop7lActive;
 				display_draw();
 			}
 		} else if (extrasLoopOptHoldFired) {
 		} else if (uiHit(offlineLoopBtnRect, extrasDownX, extrasDownY) && abs(dx) < EXTRAS_TAP_SLACK && abs(dy) < EXTRAS_TAP_SLACK) {
-			if (apTargetCount) { offlineLoopActive = !offlineLoopActive; loopCfgMarkDirty(); }
+			if (apTargetCount) { loop1rActive = !loop1rActive; loopCfgMarkDirty(); }
 			display_draw();
 		} else if (uiHit(e1BtnRect, extrasDownX, extrasDownY) && abs(dx) < EXTRAS_TAP_SLACK && abs(dy) < EXTRAS_TAP_SLACK) {
 			e1_enable = !e1_enable;

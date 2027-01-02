@@ -17,6 +17,7 @@ int extrasApTotal = 0;
 int extrasConnectBoxX = 0, extrasConnectBoxY = 0, extrasConnectBoxW = 0, extrasConnectBoxH = 0;
 int extrasListX = 0, extrasListY = 0, extrasListW = 0, extrasListH = 0;
 #define EXTRAS_LIST_ROW_H 14
+#define EXTRAS_AP_ROW_H 21
 int extrasListVisibleRows = 1;
 
 bool findExtrasConnectBoxAt(int x, int y) {
@@ -31,7 +32,7 @@ bool findExtrasListAt(int x, int y) {
 
 bool findExtrasListRowAt(int x, int y, int &outIdx) {
 	if (!findExtrasListAt(x, y)) return false;
-	int row = (y - (extrasListY + 2)) / EXTRAS_LIST_ROW_H;
+	int row = (y - (extrasListY + 2)) / EXTRAS_AP_ROW_H;
 	if (row < 0 || row >= extrasListVisibleRows) return false;
 	int idx = extrasApScroll + row;
 	if (idx < 0 || idx >= extrasApTotal) return false;
@@ -58,7 +59,7 @@ bool findExtrasTargetListAt(int x, int y) {
 
 bool findExtrasTargetListRowAt(int x, int y, int &outIdx) {
 	if (!findExtrasTargetListAt(x, y)) return false;
-	int row = (y - (extrasTargetListY + 2)) / EXTRAS_LIST_ROW_H;
+	int row = (y - (extrasTargetListY + 2)) / EXTRAS_AP_ROW_H;
 	if (row < 0 || row >= extrasTargetListVisibleRows) return false;
 	int idx = extrasTargetScroll + row;
 	if (idx < 0 || idx >= extrasTargetTotal) return false;
@@ -71,6 +72,7 @@ ExtrasConnState extrasConnState = EXTRAS_CONN_IDLE;
 Mac extrasConnMac;
 char extrasConnSsid[10] = "";
 char extrasConnIp[16] = "";
+uint8_t extrasConnChannel = 0;
 char extrasApPassword[65] = "";
 
 extern uint8_t gateway_ip[4];
@@ -207,8 +209,8 @@ void drawExtrasKeyboard() {
 	sprite.setTextDatum(TL_DATUM);
 	sprite.setTextColor(TFT_WHITE);
 	sprite.setCursor(4, 4);
-	if (kbPurpose == KB_PURPOSE_LOOP1OPT) sprite.print(loop1option_text);
-	else if (kbPurpose == KB_PURPOSE_LOOP2OPT) sprite.print(loop2option_text);
+	if (kbPurpose == KB_PURPOSE_LOOP1OPT) sprite.print(loop1r_option_text);
+	else if (kbPurpose == KB_PURPOSE_LOOP2OPT) sprite.print(loop2r_option_text);
 	else sprite.printf("Password: %s", extrasKbTargetSsid);
 
 	int fieldX = 4, fieldY = 16, fieldW = tft.width() - 8, fieldH = 16;
@@ -270,10 +272,17 @@ void drawExtrasKeyboard() {
 int lanScroll = 0;
 int lanVisibleRows = 1;
 bool extrasClientsOpen = false;
-UiRect extrasLeftSection, extrasRightSection, clientListBtnRect, loopBtnRect, lanBackRect, lanScanRect;
+UiRect extrasLeftSection, extrasRightSection, clientListBtnRect, loopBtnRect, lanScanRect;
+UiRect loop2lBtnRect, loop3lBtnRect, loop4lBtnRect, loop5lBtnRect, loop6lBtnRect, loop7lBtnRect;
 
-volatile bool loopActive = false;
-volatile bool offlineLoopActive = false;
+volatile bool loop1lActive = false;
+volatile bool loop2lActive = false;
+volatile bool loop3lActive = false;
+volatile bool loop4lActive = false;
+volatile bool loop5lActive = false;
+volatile bool loop6lActive = false;
+volatile bool loop7lActive = false;
+volatile bool loop1rActive = false;
 UiRect offlineLoopBtnRect;
 volatile bool e1_enable = false;
 UiRect e1BtnRect;
@@ -289,7 +298,7 @@ inline void saveLoopConfig() {
 	if (nvs_open("loopcfg", NVS_READWRITE, &h) != ESP_OK) return;
 	nvs_set_i32(h, "loop1opt", loop1option);
 	nvs_set_i32(h, "loop2opt", loop2option);
-	nvs_set_u8(h, "offLoop", offlineLoopActive ? 1 : 0);
+	nvs_set_u8(h, "offLoop", loop1rActive ? 1 : 0);
 	nvs_set_u8(h, "e1en", e1_enable ? 1 : 0);
 	nvs_set_u8(h, "loop2act", loop2_active ? 1 : 0);
 	nvs_commit(h);
@@ -303,7 +312,7 @@ inline void loadLoopConfig() {
 	uint8_t v;
 	if (nvs_get_i32(h, "loop1opt", &iv) == ESP_OK) loop1option = iv;
 	if (nvs_get_i32(h, "loop2opt", &iv) == ESP_OK) loop2option = iv;
-	if (nvs_get_u8(h, "offLoop", &v) == ESP_OK) offlineLoopActive = v;
+	if (nvs_get_u8(h, "offLoop", &v) == ESP_OK) loop1rActive = v;
 	if (nvs_get_u8(h, "e1en", &v) == ESP_OK) e1_enable = v;
 	if (nvs_get_u8(h, "loop2act", &v) == ESP_OK) loop2_active = v;
 	nvs_close(h);
@@ -321,13 +330,33 @@ inline void loopCfgFlushTick() {
 	saveLoopConfig();
 }
 
+void drawCenteredLines(const char *label, int cx, int cy) {
+	const int lineH = 8;
+	int lines = 1;
+	for (const char *p = label; *p; p++) if (*p == '\n') lines++;
+	int y = cy - (lines - 1) * lineH / 2;
+	char buf[32];
+	const char *start = label;
+	while (true) {
+		const char *nl = strchr(start, '\n');
+		size_t len = nl ? (size_t)(nl - start) : strlen(start);
+		if (len > sizeof(buf) - 1) len = sizeof(buf) - 1;
+		memcpy(buf, start, len);
+		buf[len] = 0;
+		sprite.drawString(buf, cx, y);
+		if (!nl) break;
+		start = nl + 1;
+		y += lineH;
+	}
+}
+
 void drawTextButton(const UiRect &r, const char *label, uint16_t color) {
 	const int rad = 5;
 	sprite.fillRoundRect(r.x, r.y, r.w, r.h, rad, TFT_BLACK);
 	sprite.drawRoundRect(r.x, r.y, r.w, r.h, rad, color);
 	sprite.setTextDatum(MC_DATUM);
 	sprite.setTextColor(color);
-	sprite.drawString(label, r.x + r.w / 2, r.y + r.h / 2 + 1);
+	drawCenteredLines(label, r.x + r.w / 2, r.y + r.h / 2 + 1);
 	sprite.setTextDatum(TL_DATUM);
 }
 
@@ -345,12 +374,10 @@ const char* lanMacLabel(const uint8_t raw[6]) {
 void drawClientList() {
 	sprite.setTextSize(1);
 	sprite.setTextDatum(TL_DATUM);
-	lanBackRect = { 4, 4, 44, 16 };
 	lanScanRect = { tft.width() - 48, 4, 44, 16 };
-	drawTextButton(lanBackRect, "Back", TFT_WHITE);
 	drawTextButton(lanScanRect, lanScanning ? "..." : "Scan", lanScanning ? TFT_YELLOW : TFT_GREENYELLOW);
 	sprite.setTextColor(TFT_WHITE);
-	sprite.setCursor(56, 8);
+	sprite.setCursor(6, 8);
 	if (lanMutex) xSemaphoreTake(lanMutex, portMAX_DELAY);
 	int shownCount = lanClientCount;
 	if (lanMutex) xSemaphoreGive(lanMutex);
@@ -364,7 +391,7 @@ void drawClientList() {
 	if (lanSelfKnown) {
 		sprite.setTextColor(TFT_GREEN);
 		sprite.setCursor(10, innerTop);
-		sprite.printf("%u.%u.%u.%u  %s  (you)",
+		sprite.printf("%u.%u.%u.%3u  %s",
 			lanSelfIp[0], lanSelfIp[1], lanSelfIp[2], lanSelfIp[3], lanMacLabel(lanSelfMac));
 		innerTop += LAN_ROW_H;
 	}
@@ -385,9 +412,8 @@ void drawClientList() {
 		bool isGateway = lanGatewayKnown && !memcmp(c.ip, lanGatewayIp, 4);
 		sprite.setTextColor(isGateway ? TFT_GOLD : TFT_WHITE);
 		sprite.setCursor(10, innerTop + i * LAN_ROW_H);
-		sprite.printf("%u.%u.%u.%u  %s", c.ip[0], c.ip[1], c.ip[2], c.ip[3], lanMacLabel(c.mac));
+		sprite.printf("%u.%u.%u.%3u  %s", c.ip[0], c.ip[1], c.ip[2], c.ip[3], lanMacLabel(c.mac));
 		if (c.hostname[0]) sprite.printf("  %s", c.hostname);
-		if (isGateway) sprite.print("  (AP)");
 	}
 	int totalForScrollbar = lanClientCount;
 	if (lanMutex) xSemaphoreGive(lanMutex);
@@ -441,9 +467,9 @@ void drawExtrasTile(const UiRect &r, const char *label, bool isToggle, bool valu
 	sprite.setTextDatum(MC_DATUM);
 	sprite.setTextColor(TFT_WHITE);
 	if (isToggle) {
-		sprite.drawString(label, r.x + r.w / 2, r.y + r.h / 2);
+		drawCenteredLines(label, r.x + r.w / 2, r.y + r.h / 2);
 	} else {
-		sprite.drawString(label, r.x + r.w / 2, r.y + r.h / 2 - 8);
+		drawCenteredLines(label, r.x + r.w / 2, r.y + r.h / 2 - 8);
 		sprite.setTextColor(TRACK_OFF);
 		sprite.drawString(">", r.x + r.w / 2, r.y + r.h - 15);
 	}
@@ -455,7 +481,7 @@ void drawExtrasConnectUI() {
 	const uint16_t TRACK_OFF = TFT_DARKGREY;
 	const bool connected = extrasConnState == EXTRAS_CONN_CONNECTED;
 	if (!connected) extrasClientsOpen = false;
-	extrasLeftSection.w = extrasRightSection.w = clientListBtnRect.w = loopBtnRect.w = lanBackRect.w = lanScanRect.w = 0;
+	extrasLeftSection.w = extrasRightSection.w = clientListBtnRect.w = loopBtnRect.w = lanScanRect.w = 0;
 	if (extrasClientsOpen) {
 		extrasConnectBoxW = 0;
 		extrasListW = 0;
@@ -503,12 +529,12 @@ void drawExtrasConnectUI() {
 		extrasTargetListW = halfW - EXTRAS_PAD * 2;
 		extrasTargetListY = targetContentY;
 		extrasTargetListH = boxY + boxH - EXTRAS_PAD - extrasTargetListY;
-		if (extrasTargetListH < EXTRAS_LIST_ROW_H) {
+		if (extrasTargetListH < EXTRAS_AP_ROW_H) {
 			extrasTargetListH = 0;
 			extrasTargetListW = 0;
 		} else {
 			sprite.drawRoundRect(extrasTargetListX, extrasTargetListY, extrasTargetListW, extrasTargetListH, 4, TRACK_OFF);
-			extrasTargetListVisibleRows = max(1, (extrasTargetListH - 4) / EXTRAS_LIST_ROW_H);
+			extrasTargetListVisibleRows = max(1, (extrasTargetListH - 4) / EXTRAS_AP_ROW_H);
 			const int targetMaxChars = max(4, (extrasTargetListW - 20) / 6);
 
 			xSemaphoreTake(apsMutex, portMAX_DELAY);
@@ -518,17 +544,20 @@ void drawExtrasConnectUI() {
 			for (auto &ap : APs) {
 				if (ti++ < extrasTargetScroll) continue;
 				if (tshown >= extrasTargetListVisibleRows) break;
-				int rowY = extrasTargetListY + 2 + tshown * EXTRAS_LIST_ROW_H;
+				int rowY = extrasTargetListY + 2 + tshown * EXTRAS_AP_ROW_H;
+				if (tshown > 0) {
+					sprite.drawFastHLine(extrasTargetListX + 6, rowY, extrasTargetListW - 12, TFT_WHITE);
+				}
 				bool wanted = isApTarget(ap.bssid);
 				sprite.setTextColor(wanted ? TFT_GOLD : (!ap.ssid[0] ? TRACK_OFF : TFT_WHITE));
-				sprite.setCursor(extrasTargetListX + 6, rowY + 3);
+				sprite.setCursor(extrasTargetListX + 6, rowY + 6);
 				if (ap.ssid[0]) sprite.printf("%.*s", targetMaxChars, ap.ssid);
 				else sprite.print("<hidden>");
 				tshown++;
 			}
 			xSemaphoreGive(apsMutex);
 
-			drawScrollbar(extrasTargetListY, extrasTargetListVisibleRows * EXTRAS_LIST_ROW_H, extrasTargetTotal, extrasTargetListVisibleRows, extrasTargetScroll);
+			drawScrollbar(extrasTargetListY, extrasTargetListVisibleRows * EXTRAS_AP_ROW_H, extrasTargetTotal, extrasTargetListVisibleRows, extrasTargetScroll);
 		}
 	} else {
 		extrasTargetListW = 0;
@@ -536,11 +565,11 @@ void drawExtrasConnectUI() {
 		const int targetTileW = (extrasTargetBoxW - EXTRAS_TILE_GAP) / 2;
 		offlineLoopBtnRect = { rightX + EXTRAS_PAD, targetContentY, targetTileW, EXTRAS_TILE_H };
 		e1BtnRect = { rightX + EXTRAS_PAD + targetTileW + EXTRAS_TILE_GAP, targetContentY, targetTileW, EXTRAS_TILE_H };
-		drawExtrasTile(offlineLoopBtnRect, loop1_name, true, offlineLoopActive, apTargetCount == 0);
-		drawExtrasTile(e1BtnRect, e1_name, true, e1_enable, false);
+		drawExtrasTile(offlineLoopBtnRect, loop1r_name, true, loop1rActive, apTargetCount == 0);
+		drawExtrasTile(e1BtnRect, e1r_name, true, e1_enable, false);
 
 		loop2BtnRect = { rightX + EXTRAS_PAD, targetContentY + EXTRAS_TILE_H + EXTRAS_TILE_GAP, targetTileW, EXTRAS_TILE_H };
-		drawExtrasTile(loop2BtnRect, loop2_name, true, loop2_active, false);
+		drawExtrasTile(loop2BtnRect, loop2r_name, true, loop2_active, false);
 	}
 
 	extrasListW = 0;
@@ -593,13 +622,13 @@ void drawExtrasConnectUI() {
 		extrasListW = halfW - EXTRAS_PAD * 2;
 		extrasListY = contentY;
 		extrasListH = boxY + boxH - EXTRAS_PAD - extrasListY;
-		if (extrasListH < EXTRAS_LIST_ROW_H) {
+		if (extrasListH < EXTRAS_AP_ROW_H) {
 			extrasListH = 0;
 			extrasListW = 0;
 			return;
 		}
 		sprite.drawRoundRect(extrasListX, extrasListY, extrasListW, extrasListH, 4, TRACK_OFF);
-		extrasListVisibleRows = max(1, (extrasListH - 4) / EXTRAS_LIST_ROW_H);
+		extrasListVisibleRows = max(1, (extrasListH - 4) / EXTRAS_AP_ROW_H);
 		const int maxChars = max(4, (extrasListW - 20) / 6);
 
 		if (!extrasApScanComplete) {
@@ -616,25 +645,34 @@ void drawExtrasConnectUI() {
 		for (auto &ap : APs) {
 			if (i++ < extrasApScroll) continue;
 			if (shown >= extrasListVisibleRows) break;
-			int rowY = extrasListY + 2 + shown * EXTRAS_LIST_ROW_H;
+			int rowY = extrasListY + 2 + shown * EXTRAS_AP_ROW_H;
+			if (shown > 0) {
+				sprite.drawFastHLine(extrasListX + 6, rowY, extrasListW - 12, TFT_WHITE);
+			}
 			bool isConnTarget = extrasConnState != EXTRAS_CONN_IDLE && ap.bssid == extrasConnMac;
 			uint16_t color = !ap.ssid[0] ? TRACK_OFF : isConnTarget ? TFT_YELLOW : TFT_WHITE;
 			sprite.setTextColor(color);
-			sprite.setCursor(extrasListX + 6, rowY + 3);
+			sprite.setCursor(extrasListX + 6, rowY + 6);
 			if (ap.ssid[0]) sprite.printf("%.*s", maxChars, ap.ssid);
 			else sprite.print("<hidden>");
 			shown++;
 		}
 		xSemaphoreGive(apsMutex);
 
-		drawScrollbar(extrasListY, extrasListVisibleRows * EXTRAS_LIST_ROW_H, extrasApTotal, extrasListVisibleRows, extrasApScroll);
+		drawScrollbar(extrasListY, extrasListVisibleRows * EXTRAS_AP_ROW_H, extrasApTotal, extrasListVisibleRows, extrasApScroll);
 		return;
 	}
 
 	const int tileW = (halfW - EXTRAS_PAD * 2 - EXTRAS_TILE_GAP) / 2;
 	const int col0 = leftX + EXTRAS_PAD;
 	const int col1 = col0 + tileW + EXTRAS_TILE_GAP;
+	const int leftRows = 4;
+	const int leftAvail = (boxY + boxH) - EXTRAS_PAD - contentY;
+	const int leftTileH = max(20, (leftAvail - (leftRows - 1) * EXTRAS_TILE_GAP) / leftRows);
 	const int row0 = contentY;
+	const int row1 = row0 + leftTileH + EXTRAS_TILE_GAP;
+	const int row2 = row1 + leftTileH + EXTRAS_TILE_GAP;
+	const int row3 = row2 + leftTileH + EXTRAS_TILE_GAP;
 
 	if (lanMutex) xSemaphoreTake(lanMutex, portMAX_DELAY);
 	int panelClientCount = lanClientCount;
@@ -643,9 +681,23 @@ void drawExtrasConnectUI() {
 	char clientsLabel[16];
 	snprintf(clientsLabel, sizeof(clientsLabel), "STAs: %d", panelClientCount);
 
-	clientListBtnRect = { col0, row0, tileW, EXTRAS_TILE_H };
-	loopBtnRect = { col1, row0, tileW, EXTRAS_TILE_H };
+	clientListBtnRect = { col0, row0, tileW, leftTileH };
+	loopBtnRect = { col1, row0, tileW, leftTileH };
+	loop2lBtnRect = { col0, row1, tileW, leftTileH };
+	loop3lBtnRect = { col1, row1, tileW, leftTileH };
+	loop4lBtnRect = { col0, row2, tileW, leftTileH };
+	loop5lBtnRect = { col1, row2, tileW, leftTileH };
+	loop6lBtnRect = { col0, row3, tileW, leftTileH };
+	loop7lBtnRect = { col1, row3, tileW, leftTileH };
 	drawExtrasTile(clientListBtnRect, clientsLabel, true, false, !connected);
-	drawExtrasTile(loopBtnRect, "Loop", true, loopActive, !connected);
-	if (!connected) clientListBtnRect.w = loopBtnRect.w = 0;
+	drawExtrasTile(loopBtnRect, loop1l_name, true, loop1lActive, !connected);
+	drawExtrasTile(loop2lBtnRect, loop2l_name, true, loop2lActive, !connected);
+	char loop3Label[24];
+	snprintf(loop3Label, sizeof(loop3Label), "%s %d", loop3l_name, (int)dhcn);
+	drawExtrasTile(loop3lBtnRect, loop3Label, true, loop3lActive, !connected);
+	drawExtrasTile(loop4lBtnRect, loop4l_name, true, loop4lActive, !connected);
+	drawExtrasTile(loop5lBtnRect, loop5l_name, true, loop5lActive, !connected);
+	drawExtrasTile(loop6lBtnRect, loop6l_name, true, loop6lActive, !connected);
+	drawExtrasTile(loop7lBtnRect, loop7l_name, true, loop7lActive, !connected);
+	if (!connected) clientListBtnRect.w = loopBtnRect.w = loop2lBtnRect.w = loop3lBtnRect.w = loop4lBtnRect.w = loop5lBtnRect.w = loop6lBtnRect.w = loop7lBtnRect.w = 0;
 }

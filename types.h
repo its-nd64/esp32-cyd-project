@@ -182,6 +182,9 @@ struct STA_Info {
 	float scActivity = 0, scRssi = 0;
 	unsigned long lastScoreUpdate = 0;
 	int staleVisits = 0;
+	unsigned long lastSeenMs = 0;
+	unsigned long leftMs = 0;
+	bool connected = true;
 	unordered_map<uint64_t, HandshakeSession> sessions;
 	unique_ptr<HandshakeSession> pending;
 	bool pendingValid = false;
